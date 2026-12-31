@@ -200,3 +200,60 @@ def test_parse_leak_sensors_falls_back_to_generated_name():
     dev["deviceName"] = None
     sensors = protocol.parse_leak_sensors({"devices": [dev]})
     assert sensors[0].name == "Govee Leak 44:55"
+
+
+# -- gateway devices (via_device_id migration) ---------------------------- #
+
+
+def test_parse_leak_sensors_captures_gateway_name():
+    devices = {
+        "devices": [
+            _device("AA:BB", "Kitchen", 0),
+            {"sku": "H5044", "device": "GW", "deviceName": "Hallway Gateway"},
+        ]
+    }
+    sensors = protocol.parse_leak_sensors(devices)
+    assert sensors[0].gateway_name == "Hallway Gateway"
+
+
+def test_parse_gateways_dedupes_and_skips_missing():
+    sensors = protocol.parse_leak_sensors(
+        {
+            "devices": [
+                _device("AA:BB", "Kitchen", 0),
+                _device("CC:DD", "Basement", 1),
+                _device("EE:FF", "Garage", 2, gw="", topic=""),
+                {"sku": "H5044", "device": "GW", "deviceName": "Hallway Gateway"},
+            ]
+        }
+    )
+    gateways = protocol.parse_gateways(sensors)
+    assert len(gateways) == 1
+    assert gateways[0].device == "GW"
+    assert gateways[0].sku == "H5044"
+    assert gateways[0].name == "Hallway Gateway"
+
+
+def test_parse_gateways_fallback_name_and_multiple_gateways():
+    sensors = protocol.parse_leak_sensors(
+        {
+            "devices": [
+                _device("AA:BB", "Kitchen", 0, gw="GW-ONE-12345"),
+                _device("CC:DD", "Basement", 1, gw="GW-TWO-67890"),
+            ]
+        }
+    )
+    gateways = protocol.parse_gateways(sensors)
+    assert [g.device for g in gateways] == ["GW-ONE-12345", "GW-TWO-67890"]
+    assert gateways[0].name == "Govee Gateway 12345"
+    assert gateways[1].name == "Govee Gateway 67890"
+
+
+def test_no_deprecated_via_device_parameter():
+    # HA removes the identifier-tuple via_device parameter in 2027.8;
+    # entities must link with via_device_id instead (issue #1).
+    for path in _DIR.glob("*.py"):
+        source = path.read_text()
+        assert "via_device=" not in source, path.name
+        assert '"via_device"' not in source, path.name
+    assert "via_device_id" in (_DIR / "entity.py").read_text()
