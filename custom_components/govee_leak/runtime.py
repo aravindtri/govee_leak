@@ -62,6 +62,10 @@ class GoveeLeakRuntime:
         self._cancel_watchdog = None
         # device id -> SensorState
         self.states: dict[str, SensorState] = {}
+        # Govee gateway device id -> HA device registry id. Filled by
+        # async_setup_entry (gateway devices are registered before the
+        # platforms load) so entities can link with via_device_id.
+        self.gateway_device_ids: dict[str, str] = {}
         # (gateway_device, sno) -> device id
         self._route: dict[tuple[str, int], str] = {}
 

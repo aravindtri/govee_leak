@@ -21,12 +21,17 @@ class GoveeLeakEntity(Entity):
         self._device = device
         self._state: SensorState = runtime.states[device]
         sensor = self._state.sensor
+        # via_device_id needs the gateway's HA device registry id, so the
+        # gateway device is registered in async_setup_entry before any
+        # platform loads. Always pass the key: HA preserves omitted fields,
+        # so a sensor unpaired from its gateway would keep the stale link
+        # unless via_device_id=None explicitly clears it.
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device)},
             name=sensor.name,
             manufacturer="Govee",
             model=LEAK_SKU,
-            via_device=(DOMAIN, sensor.gateway_device) if sensor.gateway_device else None,
+            via_device_id=runtime.gateway_device_ids.get(sensor.gateway_device),
         )
 
     @property

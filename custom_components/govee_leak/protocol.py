@@ -69,6 +69,44 @@ class LeakSensor:
     gateway_sku: str
     gateway_topic: str
     battery: int | None
+    gateway_name: str = ""
+
+
+@dataclass
+class Gateway:
+    """A physical gateway (H5044/H5043) that leak sensors report through."""
+
+    device: str
+    sku: str
+    name: str
+
+
+def parse_gateways(sensors) -> list[Gateway]:
+    """Dedupe the gateways referenced by leak sensors, in first-seen order.
+
+    Sensors without gateway info are skipped. A gateway's sku/name are
+    filled from the first sensor that carries them, with a generated name
+    as fallback so the HA device is never nameless.
+    """
+    gateways: dict[str, Gateway] = {}
+    for sensor in sensors:
+        device = sensor.gateway_device
+        if not device:
+            continue
+        gateway = gateways.get(device)
+        if gateway is None:
+            gateway = Gateway(
+                device=device,
+                sku=sensor.gateway_sku or "",
+                name=sensor.gateway_name or f"Govee Gateway {device[-5:]}",
+            )
+            gateways[device] = gateway
+            continue
+        if not gateway.sku and sensor.gateway_sku:
+            gateway.sku = sensor.gateway_sku
+        if sensor.gateway_name and gateway.name.startswith("Govee Gateway "):
+            gateway.name = sensor.gateway_name
+    return list(gateways.values())
 
 
 def _expand(o):
@@ -77,6 +115,13 @@ def _expand(o):
 
 def parse_leak_sensors(device_list: dict) -> list[LeakSensor]:
     """Extract H5059 leak sensors from the device-list response."""
+    # The gateway itself is also a device-list entry; keep its user-given
+    # name so the HA gateway device matches the Govee app.
+    gateway_names = {
+        d.get("device"): d.get("deviceName")
+        for d in device_list.get("devices", [])
+        if d.get("sku") in GATEWAY_SKUS and d.get("device") and d.get("deviceName")
+    }
     out: list[LeakSensor] = []
     for d in device_list.get("devices", []):
         if d.get("sku") != LEAK_SKU:
@@ -93,6 +138,7 @@ def parse_leak_sensors(device_list: dict) -> list[LeakSensor]:
                 gateway_sku=gi.get("sku", ""),
                 gateway_topic=gi.get("topic", ""),
                 battery=ds.get("battery"),
+                gateway_name=gateway_names.get(gi.get("device"), ""),
             )
         )
     return out
