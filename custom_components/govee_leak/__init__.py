@@ -1,6 +1,7 @@
 """The GoveeLife Water Leak (H5059) integration."""
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from homeassistant.config_entries import ConfigEntry
@@ -33,6 +34,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     try:
         await runtime.async_setup()
+    except asyncio.CancelledError:
+        await _async_shutdown_quietly(runtime)
+        raise
     except NeedsVerificationCode as err:
         await _async_shutdown_quietly(runtime)
         # Govee wants a fresh emailed code; the user must re-authenticate.
@@ -52,11 +56,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     try:
         _register_gateway_devices(hass, entry, runtime)
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    except Exception:
+    except BaseException:
         # The MQTT client and timers are already running, and HA does not
         # call async_unload_entry after a failed setup, so without this a
         # retry would leave a second connection running alongside the new
         # one. Drop the stored runtime and shut it down before re-raising.
+        # BaseException, not Exception: cancellation of platform setup
+        # raises asyncio.CancelledError, which must clean up the same way.
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
         await _async_shutdown_quietly(runtime)
         raise
@@ -66,11 +72,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_shutdown_quietly(runtime: GoveeLeakRuntime) -> None:
-    """Shut a runtime down without masking the setup error that caused it."""
-    try:
-        await runtime.async_shutdown()
-    except Exception:  # noqa: BLE001
-        _LOGGER.exception("Failed to shut down Govee leak runtime after setup error")
+    """Shut a runtime down without masking the setup error that caused it.
+
+    The shutdown is shielded: if setup was cancelled, awaiting it directly
+    would raise CancelledError again before the MQTT client and timers are
+    stopped. Cancellation is re-raised once cleanup has finished, so the
+    caller still sees the setup as cancelled.
+    """
+    shutdown = asyncio.ensure_future(runtime.async_shutdown())
+    cancelled = False
+    while not shutdown.done():
+        try:
+            await asyncio.shield(shutdown)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception(
+                "Failed to shut down Govee leak runtime after setup error"
+            )
+            break
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 def _register_gateway_devices(

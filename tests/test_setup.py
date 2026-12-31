@@ -129,6 +129,9 @@ class _FakeRuntime:
     instances: list = []
     sensors_to_load: list = []
     setup_error: Exception | None = None
+    shutdown_gate: asyncio.Event | None = None
+    shutdown_started: asyncio.Event | None = None
+    shutdown_completed: bool = False
 
     def __init__(self, hass, entry, email, password) -> None:
         self.hass = hass
@@ -150,6 +153,11 @@ class _FakeRuntime:
 
     async def async_shutdown(self) -> None:
         self.shutdown_calls += 1
+        if _FakeRuntime.shutdown_started is not None:
+            _FakeRuntime.shutdown_started.set()
+        if _FakeRuntime.shutdown_gate is not None:
+            await _FakeRuntime.shutdown_gate.wait()
+        _FakeRuntime.shutdown_completed = True
 
 
 class _GoveeAuthError(Exception):
@@ -224,6 +232,9 @@ def _reset_fake_runtime(sensors, setup_error=None) -> None:
     _FakeRuntime.instances = []
     _FakeRuntime.sensors_to_load = sensors
     _FakeRuntime.setup_error = setup_error
+    _FakeRuntime.shutdown_gate = None
+    _FakeRuntime.shutdown_started = None
+    _FakeRuntime.shutdown_completed = False
 
 
 # -- unpaired sensors clear their gateway link ---------------------------- #
@@ -332,3 +343,65 @@ def test_remove_config_entry_device_only_for_retired_devices():
     # Entry not loaded: cannot tell active from retired, refuse.
     hass.data[const.DOMAIN] = {}
     assert removable("OLD-GW") is False
+
+
+def test_cancelled_platform_setup_shuts_down_runtime():
+    """HA cancelling platform setup must not leak MQTT client/timers.
+
+    CancelledError is a BaseException, so it bypasses ``except Exception``;
+    cleanup must run anyway, survive a second cancellation while shutdown
+    is in progress, and then re-raise the cancellation.
+    """
+    _reset_fake_runtime([_sensor("S1")])
+    hass = _Hass(_Registry())
+
+    async def _run():
+        _FakeRuntime.shutdown_gate = asyncio.Event()
+        _FakeRuntime.shutdown_started = asyncio.Event()
+        forwarding = asyncio.Event()
+
+        async def _hang(entry, platforms):
+            forwarding.set()
+            await asyncio.Event().wait()
+
+        hass.config_entries.async_forward_entry_setups = _hang
+        task = asyncio.ensure_future(
+            integration.async_setup_entry(hass, _entry())
+        )
+        await forwarding.wait()
+        task.cancel()
+        # Cleanup starts; cancel again while shutdown is still running.
+        await _FakeRuntime.shutdown_started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not _FakeRuntime.shutdown_completed
+        _FakeRuntime.shutdown_gate.set()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        else:  # pragma: no cover
+            raise AssertionError("setup should have re-raised CancelledError")
+
+    asyncio.run(_run())
+    runtime = _FakeRuntime.instances[-1]
+    assert runtime.shutdown_calls == 1
+    assert _FakeRuntime.shutdown_completed is True
+    assert "entry-1" not in hass.data.get(const.DOMAIN, {})
+
+
+def test_cancelled_runtime_setup_shuts_down_and_reraises():
+    _reset_fake_runtime(
+        [_sensor("S1")], setup_error=asyncio.CancelledError()
+    )
+    hass = _Hass(_Registry())
+    try:
+        asyncio.run(integration.async_setup_entry(hass, _entry()))
+    except asyncio.CancelledError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("cancellation should propagate, not be converted")
+
+    runtime = _FakeRuntime.instances[-1]
+    assert runtime.shutdown_calls == 1
+    assert hass.forwarded == []
