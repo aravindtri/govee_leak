@@ -52,6 +52,9 @@ class GoveeIotClient:
         self._cert_file: str | None = None
         self._key_file: str | None = None
         self._stop = threading.Event()
+        # Serializes start()/stop() across executor threads so a stop
+        # racing startup cannot interleave with client creation.
+        self._lifecycle_lock = threading.Lock()
         self._connected = False
         # Monotonic timestamp of the last inbound message (or successful
         # connect). Used by the runtime watchdog to detect a silently dead
@@ -81,19 +84,31 @@ class GoveeIotClient:
         return ctx
 
     def start(self) -> None:
-        client = mqtt.Client(
-            callback_api_version=mqtt.CallbackAPIVersion.VERSION1,
-            client_id=self._creds.mqtt_client_id,
-        )
-        client.tls_set_context(self._tls_context())
-        client.on_connect = self._on_connect
-        client.on_disconnect = self._on_disconnect
-        client.on_message = self._on_message
-        self._client = client
-        client.connect_async(self._creds.endpoint, 8883, keepalive=60)
-        client.loop_start()
+        with self._lifecycle_lock:
+            if self._stop.is_set():
+                # stop() already ran (shutdown raced startup): do not
+                # bring a client up after the entry has unloaded.
+                return
+            client = mqtt.Client(
+                callback_api_version=mqtt.CallbackAPIVersion.VERSION1,
+                client_id=self._creds.mqtt_client_id,
+            )
+            client.tls_set_context(self._tls_context())
+            client.on_connect = self._on_connect
+            client.on_disconnect = self._on_disconnect
+            client.on_message = self._on_message
+            self._client = client
+            client.connect_async(self._creds.endpoint, 8883, keepalive=60)
+            client.loop_start()
 
     def _on_connect(self, client, _userdata, _flags, rc) -> None:
+        if self._stop.is_set():
+            self._connected = False
+            try:
+                client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            return
         if rc == 0:
             self._connected = True
             self._last_activity = time.monotonic()
@@ -175,18 +190,23 @@ class GoveeIotClient:
             _LOGGER.exception("Error dispatching Govee readings")
 
     def stop(self) -> None:
+        # Set the flag before taking the lock so a start() waiting on
+        # the lock sees it and aborts; the lock then serializes the
+        # actual teardown with any start() already in progress.
         self._stop.set()
-        if self._client is not None:
-            try:
-                self._client.loop_stop()
-                self._client.disconnect()
-            except Exception:  # noqa: BLE001
-                pass
-            self._client = None
-        for path in (self._cert_file, self._key_file):
-            if path and os.path.exists(path):
+        with self._lifecycle_lock:
+            self._connected = False
+            if self._client is not None:
                 try:
-                    os.unlink(path)
-                except OSError:
+                    self._client.loop_stop()
+                    self._client.disconnect()
+                except Exception:  # noqa: BLE001
                     pass
-        self._cert_file = self._key_file = None
+                self._client = None
+            for path in (self._cert_file, self._key_file):
+                if path and os.path.exists(path):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+            self._cert_file = self._key_file = None

@@ -1,6 +1,7 @@
 """Runtime state holder for the GoveeLife Water Leak integration."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -13,7 +14,15 @@ from homeassistant.helpers.event import async_track_time_interval
 from .api import GoveeCloud, GoveeCreds
 from .const import SIGNAL_AVAILABILITY, SIGNAL_UPDATE
 from .iot import GoveeIotClient
-from .protocol import LeakSensor, SensorReading, parse_leak_sensors
+from .protocol import (
+    Gateway,
+    LeakSensor,
+    SensorReading,
+    merge_gateways,
+    parse_gateways,
+    parse_gateways_from_device_list,
+    parse_leak_sensors,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -58,10 +67,25 @@ class GoveeLeakRuntime:
         self._cloud = GoveeCloud(email, password)
         self._iot: GoveeIotClient | None = None
         self._creds: GoveeCreds | None = None
+        # Set by async_shutdown. Checked after every await in setup and
+        # restart so an in-flight reconnect cannot start a new client
+        # after the entry has unloaded.
+        self._closed = False
+        # Retained MQTT startup task: cancelling the waiter does not stop
+        # the executor worker, so shutdown must wait for startup to
+        # finish before calling stop().
+        self._iot_start_task: asyncio.Task | None = None
+        # Serializes watchdog/reauth/manual restarts so two cannot
+        # interleave stop/start and orphan a client.
+        self._restart_lock = asyncio.Lock()
         self._cancel_reauth = None
         self._cancel_watchdog = None
         # device id -> SensorState
         self.states: dict[str, SensorState] = {}
+        # Every gateway the account lists, including ones whose last
+        # leak sensor was unpaired. Registered as HA devices and kept
+        # out of manual deletion while the account still reports them.
+        self.gateways: list[Gateway] = []
         # Govee gateway device id -> HA device registry id. Filled by
         # async_setup_entry (gateway devices are registered before the
         # platforms load) so entities can link with via_device_id.
@@ -80,13 +104,25 @@ class GoveeLeakRuntime:
         device_list = await self.hass.async_add_executor_job(
             self._cloud.device_list, creds.token
         )
-        for sensor in parse_leak_sensors(device_list):
+        # parse_leak_sensors rejects a malformed/incomplete response
+        # instead of looking like an empty account.
+        sensors = parse_leak_sensors(device_list)
+        self.gateways = merge_gateways(
+            parse_gateways_from_device_list(device_list),
+            parse_gateways(sensors),
+        )
+        for sensor in sensors:
             self.states[sensor.device] = SensorState(
                 sensor=sensor, battery=sensor.battery
             )
-            self._route[(sensor.gateway_device, sensor.sno)] = sensor.device
+            if sensor.gateway_device:
+                self._route[(sensor.gateway_device, sensor.sno)] = sensor.device
 
-        _LOGGER.info("Discovered %d Govee leak sensors", len(self.states))
+        _LOGGER.info(
+            "Discovered %d Govee leak sensors on %d gateways",
+            len(self.states),
+            len(self.gateways),
+        )
         await self._async_start_iot(creds)
         self._cancel_reauth = async_track_time_interval(
             self.hass, self._async_reauth, REAUTH_INTERVAL
@@ -96,6 +132,8 @@ class GoveeLeakRuntime:
         )
 
     async def _async_start_iot(self, creds: GoveeCreds) -> None:
+        if self._closed:
+            return
         poll_topics = sorted(
             {
                 s.sensor.gateway_topic
@@ -103,15 +141,28 @@ class GoveeLeakRuntime:
                 if s.sensor.gateway_topic
             }
         )
-        self._iot = GoveeIotClient(
+        client = GoveeIotClient(
             creds,
             on_readings=self._handle_readings_threadsafe,
             on_connection=self._handle_connection_threadsafe,
             poll_topics=poll_topics,
         )
+        self._iot = client
         # Building the SSL context (load_default_certs / load_cert_chain) is
-        # blocking, so start the client in the executor.
-        await self.hass.async_add_executor_job(self._iot.start)
+        # blocking, so start the client in the executor. Retain the task
+        # and shield the wait: cancelling this waiter must not orphan the
+        # worker, and async_shutdown waits for it before calling stop().
+        start_task = asyncio.ensure_future(
+            self.hass.async_add_executor_job(client.start)
+        )
+        self._iot_start_task = start_task
+        await asyncio.shield(start_task)
+        if self._closed:
+            # Shutdown raced with startup and may already have stopped
+            # this client; stop() is idempotent, so make sure.
+            await self.hass.async_add_executor_job(client.stop)
+            if self._iot is client:
+                self._iot = None
 
     async def _async_reauth(self, _now=None) -> None:
         """Refresh credentials and restart the IoT connection."""
@@ -119,6 +170,12 @@ class GoveeLeakRuntime:
 
     async def _async_restart_iot(self, *, reauth: bool) -> None:
         """Tear down and restart the IoT stream, optionally re-authenticating."""
+        async with self._restart_lock:
+            await self._async_restart_iot_locked(reauth=reauth)
+
+    async def _async_restart_iot_locked(self, *, reauth: bool) -> None:
+        if self._closed:
+            return
         if reauth or self._creds is None:
             try:
                 creds = await self.hass.async_add_executor_job(
@@ -129,9 +186,14 @@ class GoveeLeakRuntime:
                 self._mark_all_unavailable()
                 return
             self._creds = creds
+        if self._closed:
+            # Unloaded while re-authenticating: do not start a new client.
+            return
         if self._iot is not None:
             await self.hass.async_add_executor_job(self._iot.stop)
             self._iot = None
+        if self._closed:
+            return
         try:
             await self._async_start_iot(self._creds)
         except Exception as err:  # noqa: BLE001
@@ -148,6 +210,8 @@ class GoveeLeakRuntime:
         come back for STALE_AFTER we force a full reconnect (with re-auth, in
         case the cert/token expired).
         """
+        if self._closed:
+            return
         iot = self._iot
         if iot is None:
             return
@@ -163,6 +227,8 @@ class GoveeLeakRuntime:
 
     async def async_poll_now(self) -> None:
         """Manually request a fresh status dump from the gateway(s)."""
+        if self._closed:
+            return
         iot = self._iot
         if iot is None:
             return
@@ -182,6 +248,8 @@ class GoveeLeakRuntime:
 
     @callback
     def _apply_readings(self, gateway: str, readings: list[SensorReading]) -> None:
+        if self._closed:
+            return
         for reading in readings:
             device = self._route.get((gateway, reading.sno))
             if device is None:
@@ -200,20 +268,64 @@ class GoveeLeakRuntime:
     @callback
     def _apply_connection(self, connected: bool) -> None:
         for device, state in self.states.items():
-            state.available = connected
+            # Broker connectivity alone does not make a sensor available:
+            # an unpaired sensor has no gateway route for leak readings.
+            state.available = bool(
+                connected
+                and not self._closed
+                and state.sensor.gateway_device
+                and state.sensor.gateway_topic
+            )
             async_dispatcher_send(self.hass, f"{SIGNAL_AVAILABILITY}_{device}")
 
     def _mark_all_unavailable(self) -> None:
         """Flag every sensor unavailable (called from the HA loop)."""
         self._handle_connection_threadsafe(False)
 
+    async def _async_wait_shielded(self, task: asyncio.Task) -> bool:
+        """Wait for a task to finish; return True if we were cancelled.
+
+        Cancellation of the waiter does not stop the underlying executor
+        worker, so keep waiting (shielded) and let the caller re-raise
+        the cancellation after cleanup has actually finished.
+        """
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:  # noqa: BLE001
+                break
+        if task.done() and not task.cancelled():
+            # Retrieve any exception so it is not reported as unhandled;
+            # the original waiter (if any) already saw it via its shield.
+            task.exception()
+        return cancelled
+
     async def async_shutdown(self) -> None:
+        # First, so in-flight setup/restart work cannot start a new
+        # client after this returns.
+        self._closed = True
         if self._cancel_reauth is not None:
             self._cancel_reauth()
             self._cancel_reauth = None
         if self._cancel_watchdog is not None:
             self._cancel_watchdog()
             self._cancel_watchdog = None
-        if self._iot is not None:
-            await self.hass.async_add_executor_job(self._iot.stop)
-            self._iot = None
+        cancelled = False
+        start_task = self._iot_start_task
+        if start_task is not None:
+            # Startup may still be running in the executor even though
+            # its waiter was cancelled. Wait for it before stop(), or
+            # start() can finish afterwards and leave a live client.
+            cancelled = await self._async_wait_shielded(start_task) or cancelled
+        iot = self._iot
+        self._iot = None
+        if iot is not None:
+            stop_task = asyncio.ensure_future(
+                self.hass.async_add_executor_job(iot.stop)
+            )
+            cancelled = await self._async_wait_shielded(stop_task) or cancelled
+        if cancelled:
+            raise asyncio.CancelledError

@@ -22,6 +22,28 @@ _DIR = (
 )
 _PKG = "_govee_leak_setup_test"
 
+# Snapshot sys.modules so the stubs below can be restored after loading;
+# otherwise they leak into other test files collected in the same run.
+_STUB_NAMES = [
+    "homeassistant",
+    "homeassistant.config_entries",
+    "homeassistant.const",
+    "homeassistant.core",
+    "homeassistant.exceptions",
+    "homeassistant.helpers",
+    "homeassistant.helpers.device_registry",
+    "homeassistant.helpers.dispatcher",
+    "homeassistant.helpers.entity",
+    "homeassistant.helpers.event",
+    _PKG,
+    f"{_PKG}.api",
+    f"{_PKG}.const",
+    f"{_PKG}.entity",
+    f"{_PKG}.protocol",
+    f"{_PKG}.runtime",
+]
+_saved_modules = {name: sys.modules.get(name) for name in _STUB_NAMES}
+
 
 class _Platform(enum.Enum):
     BINARY_SENSOR = "binary_sensor"
@@ -128,6 +150,7 @@ class _FakeRuntime:
 
     instances: list = []
     sensors_to_load: list = []
+    gateways_to_load: list = []
     setup_error: Exception | None = None
     shutdown_gate: asyncio.Event | None = None
     shutdown_started: asyncio.Event | None = None
@@ -137,6 +160,7 @@ class _FakeRuntime:
         self.hass = hass
         self.entry = entry
         self.states: dict = {}
+        self.gateways: list = []
         self.gateway_device_ids: dict = {}
         self.shutdown_calls = 0
         _FakeRuntime.instances.append(self)
@@ -146,6 +170,7 @@ class _FakeRuntime:
         return [state.sensor for state in self.states.values()]
 
     async def async_setup(self) -> None:
+        self.gateways = list(_FakeRuntime.gateways_to_load)
         for sensor in _FakeRuntime.sensors_to_load:
             self.states[sensor.device] = _SensorState(sensor=sensor)
         if _FakeRuntime.setup_error is not None:
@@ -178,6 +203,12 @@ _stub(
 entity = _load("entity")
 integration = _load("")
 
+for _name, _original in _saved_modules.items():
+    if _original is None:
+        sys.modules.pop(_name, None)
+    else:
+        sys.modules[_name] = _original
+
 
 def _sensor(device: str, gateway: str = "GW1", sno: int = 0):
     return protocol.LeakSensor(
@@ -193,16 +224,40 @@ def _sensor(device: str, gateway: str = "GW1", sno: int = 0):
 
 
 class _Registry:
+    """Persistent device registry with HA's field-preservation semantics.
+
+    Devices keep a stable id per identifier across setups; applying
+    device info updates only the fields present, so an omitted
+    via_device_id preserves the old link and an explicit None clears it.
+    """
+
     def __init__(self, error: Exception | None = None) -> None:
         self.error = error
         self.calls: list = []
+        self.devices: dict = {}
+
+    def apply_device_info(self, info: dict):
+        identifier = next(iter(info["identifiers"]))[1]
+        device = self.devices.get(identifier)
+        if device is None:
+            device = types.SimpleNamespace(
+                id=f"ha-{identifier}",
+                identifiers=set(info["identifiers"]),
+                via_device_id=None,
+                name=None,
+                model=None,
+            )
+            self.devices[identifier] = device
+        for field in ("via_device_id", "name", "model"):
+            if field in info:
+                setattr(device, field, info[field])
+        return device
 
     def async_get_or_create(self, **kwargs):
         self.calls.append(kwargs)
         if self.error is not None:
             raise self.error
-        identifier = next(iter(kwargs["identifiers"]))[1]
-        return types.SimpleNamespace(id=f"ha-{identifier}")
+        return self.apply_device_info(kwargs)
 
 
 class _Hass:
@@ -210,12 +265,45 @@ class _Hass:
         self.data: dict = {}
         self.registry = registry
         self.forwarded: list = []
+        self.unload_calls: list = []
+        # Platforms HA currently has loaded for the entry. Forwarding
+        # again while any remain is the duplicate-setup rejection a
+        # partial setup must clean up to avoid.
+        self.loaded_platforms: set = set()
+        self.forward_partial: list | None = None
+        self.forward_error: BaseException | None = None
+        self.unload_error: Exception | None = None
+        self.unload_result: bool = True
+        self.create_entities: bool = False
 
         async def _forward(entry, platforms):
+            if self.loaded_platforms:
+                raise RuntimeError(
+                    f"duplicate setup: {self.loaded_platforms} still loaded"
+                )
             self.forwarded.append((entry.entry_id, list(platforms)))
+            if self.forward_partial is not None:
+                self.loaded_platforms.update(self.forward_partial)
+                raise self.forward_error or RuntimeError("platform setup failed")
+            self.loaded_platforms.update(platforms)
+            if self.create_entities:
+                # Mirror the entity platforms: each sensor entity's
+                # device info is applied to the persistent registry.
+                runtime = self.data[const.DOMAIN][entry.entry_id]
+                for sensor in runtime.sensors:
+                    ent = entity.GoveeLeakEntity(runtime, sensor.device)
+                    self.registry.apply_device_info(ent._attr_device_info)
+
+        async def _unload(entry, platforms):
+            self.unload_calls.append((entry.entry_id, list(platforms)))
+            if self.unload_error is not None:
+                raise self.unload_error
+            self.loaded_platforms.difference_update(platforms)
+            return self.unload_result
 
         self.config_entries = types.SimpleNamespace(
-            async_forward_entry_setups=_forward
+            async_forward_entry_setups=_forward,
+            async_unload_platforms=_unload,
         )
 
 
@@ -228,9 +316,10 @@ def _entry():
     )
 
 
-def _reset_fake_runtime(sensors, setup_error=None) -> None:
+def _reset_fake_runtime(sensors, setup_error=None, gateways=None) -> None:
     _FakeRuntime.instances = []
     _FakeRuntime.sensors_to_load = sensors
+    _FakeRuntime.gateways_to_load = gateways or []
     _FakeRuntime.setup_error = setup_error
     _FakeRuntime.shutdown_gate = None
     _FakeRuntime.shutdown_started = None
@@ -323,6 +412,7 @@ def test_successful_setup_registers_gateway_and_forwards():
 def test_remove_config_entry_device_only_for_retired_devices():
     runtime = _FakeRuntime(None, None, "e", "p")
     runtime.states = {"S1": _SensorState(sensor=_sensor("S1"))}
+    runtime.gateways = [protocol.Gateway("GW-ONLY", "H5043", "Hallway Gateway")]
     hass = _Hass(_Registry())
     hass.data[const.DOMAIN] = {"entry-1": runtime}
     entry = _entry()
@@ -336,6 +426,7 @@ def test_remove_config_entry_device_only_for_retired_devices():
         )
 
     assert removable("GW1") is False  # gateway still in use
+    assert removable("GW-ONLY") is False  # listed gateway, no sensors left
     assert removable("S1") is False  # sensor still reported
     assert removable("OLD-GW") is True  # replaced gateway
     assert removable("OLD-SENSOR") is True  # retired sensor
@@ -361,6 +452,8 @@ def test_cancelled_platform_setup_shuts_down_runtime():
         forwarding = asyncio.Event()
 
         async def _hang(entry, platforms):
+            # One platform loaded before the cancellation lands.
+            hass.loaded_platforms.add(_Platform.SENSOR)
             forwarding.set()
             await asyncio.Event().wait()
 
@@ -368,26 +461,40 @@ def test_cancelled_platform_setup_shuts_down_runtime():
         task = asyncio.ensure_future(
             integration.async_setup_entry(hass, _entry())
         )
-        await forwarding.wait()
-        task.cancel()
-        # Cleanup starts; cancel again while shutdown is still running.
-        await _FakeRuntime.shutdown_started.wait()
-        task.cancel()
-        await asyncio.sleep(0)
-        assert not _FakeRuntime.shutdown_completed
-        _FakeRuntime.shutdown_gate.set()
         try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        else:  # pragma: no cover
-            raise AssertionError("setup should have re-raised CancelledError")
+            await asyncio.wait_for(forwarding.wait(), 5)
+            task.cancel()
+            # Cleanup starts; cancel again while shutdown is still running.
+            await asyncio.wait_for(_FakeRuntime.shutdown_started.wait(), 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not _FakeRuntime.shutdown_completed
+            _FakeRuntime.shutdown_gate.set()
+            try:
+                await asyncio.wait_for(task, 5)
+            except asyncio.CancelledError:
+                pass
+            else:  # pragma: no cover
+                raise AssertionError("setup should have re-raised CancelledError")
+        finally:
+            # Never leave the gate shut or the task running: a cleanup
+            # regression should fail this test, not hang the suite.
+            _FakeRuntime.shutdown_gate.set()
+            if not task.done():
+                task.cancel()
+                try:
+                    await asyncio.wait_for(task, 5)
+                except (asyncio.CancelledError, TimeoutError):
+                    pass
 
     asyncio.run(_run())
     runtime = _FakeRuntime.instances[-1]
     assert runtime.shutdown_calls == 1
     assert _FakeRuntime.shutdown_completed is True
     assert "entry-1" not in hass.data.get(const.DOMAIN, {})
+    # The platform that loaded before cancellation was unloaded.
+    assert hass.loaded_platforms == set()
+    assert len(hass.unload_calls) == 1
 
 
 def test_cancelled_runtime_setup_shuts_down_and_reraises():
@@ -405,3 +512,119 @@ def test_cancelled_runtime_setup_shuts_down_and_reraises():
     runtime = _FakeRuntime.instances[-1]
     assert runtime.shutdown_calls == 1
     assert hass.forwarded == []
+
+
+# -- partial setup, retry, and persistent-registry reload ----------------- #
+
+
+def test_partial_platform_setup_unloads_and_retry_succeeds():
+    """A platform that loaded before a failure must be unloaded.
+
+    Otherwise its entities stay attached to the dead runtime and HA
+    rejects setting the same entry up again on retry.
+    """
+    _reset_fake_runtime([_sensor("S1")])
+    hass = _Hass(_Registry())
+    hass.forward_partial = [_Platform.BINARY_SENSOR, _Platform.SENSOR]
+    hass.forward_error = RuntimeError("button platform exploded")
+    entry = _entry()
+
+    try:
+        asyncio.run(integration.async_setup_entry(hass, entry))
+    except RuntimeError as err:
+        assert str(err) == "button platform exploded"
+    else:  # pragma: no cover
+        raise AssertionError("setup should have re-raised the platform error")
+
+    first_runtime = _FakeRuntime.instances[-1]
+    assert first_runtime.shutdown_calls == 1
+    assert hass.loaded_platforms == set()
+    assert len(hass.unload_calls) == 1
+    assert "entry-1" not in hass.data.get(const.DOMAIN, {})
+
+    # Retry the same entry: no duplicate-setup rejection.
+    hass.forward_partial = None
+    hass.forward_error = None
+    assert asyncio.run(integration.async_setup_entry(hass, entry)) is True
+    assert hass.loaded_platforms == set(integration.PLATFORMS)
+    assert hass.data[const.DOMAIN]["entry-1"] is not first_runtime
+
+
+def test_unload_failure_still_shuts_down_runtime():
+    _reset_fake_runtime([_sensor("S1")])
+    hass = _Hass(_Registry())
+    hass.forward_partial = [_Platform.SENSOR]
+    hass.forward_error = RuntimeError("platform setup failed")
+    hass.unload_error = RuntimeError("unload exploded")
+
+    try:
+        asyncio.run(integration.async_setup_entry(hass, _entry()))
+    except RuntimeError as err:
+        # The original setup error propagates, not the unload error.
+        assert str(err) == "platform setup failed"
+    else:  # pragma: no cover
+        raise AssertionError("setup should have re-raised the platform error")
+
+    runtime = _FakeRuntime.instances[-1]
+    assert runtime.shutdown_calls == 1
+    assert _FakeRuntime.shutdown_completed is True
+
+
+def test_gateway_without_sensors_is_registered():
+    gateway = protocol.Gateway("GW-ONLY", "H5043", "Hallway Gateway")
+    _reset_fake_runtime(
+        [_sensor("S1", gateway="", sno=0)], gateways=[gateway]
+    )
+    hass = _Hass(_Registry())
+    assert asyncio.run(integration.async_setup_entry(hass, _entry())) is True
+
+    runtime = _FakeRuntime.instances[-1]
+    assert runtime.gateway_device_ids == {"GW-ONLY": "ha-GW-ONLY"}
+    device = hass.registry.devices["GW-ONLY"]
+    assert device.model == "H5043"
+    assert device.name == "Hallway Gateway"
+
+
+def test_reload_unlink_and_repair_against_persistent_registry():
+    """Two full setups against one registry: stable ids, unlink, re-pair."""
+    hass = _Hass(_Registry())
+    hass.create_entities = True
+    entry = _entry()
+    gateway = protocol.Gateway("GW1", "H5044", "Hallway Gateway")
+
+    async def _setup_and_unload(sensors):
+        _reset_fake_runtime(sensors, gateways=[gateway])
+        assert await integration.async_setup_entry(hass, entry) is True
+        ids = {
+            identifier: device.id
+            for identifier, device in hass.registry.devices.items()
+        }
+        assert await integration.async_unload_entry(hass, entry) is True
+        return ids
+
+    async def _run():
+        # First setup: both sensors paired to the gateway.
+        ids1 = await _setup_and_unload(
+            [_sensor("S1", sno=0), _sensor("S2", sno=1)]
+        )
+        assert hass.registry.devices["S1"].via_device_id == "ha-GW1"
+        assert hass.registry.devices["S2"].via_device_id == "ha-GW1"
+
+        # Reload with S1 unpaired: its link clears, S2 is undisturbed,
+        # and every device keeps its registry id.
+        ids2 = await _setup_and_unload(
+            [_sensor("S1", gateway="", sno=0), _sensor("S2", sno=1)]
+        )
+        assert ids2 == ids1
+        assert hass.registry.devices["S1"].via_device_id is None
+        assert hass.registry.devices["S2"].via_device_id == "ha-GW1"
+
+        # Reload with S1 re-paired: the link comes back, same ids.
+        ids3 = await _setup_and_unload(
+            [_sensor("S1", sno=0), _sensor("S2", sno=1)]
+        )
+        assert ids3 == ids1
+        assert hass.registry.devices["S1"].via_device_id == "ha-GW1"
+        assert hass.registry.devices["S2"].via_device_id == "ha-GW1"
+
+    asyncio.run(_run())

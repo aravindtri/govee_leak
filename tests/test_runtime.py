@@ -1,0 +1,336 @@
+"""Runtime race/availability tests with Home Assistant stubbed out.
+
+The real ``runtime``, ``protocol`` and ``const`` code is loaded; the HA
+modules, the cloud ``api`` module and the MQTT ``iot`` module are fakes.
+Executor jobs run on a real thread, like HA's, so cancelling a waiter
+does not stop the worker -- which is exactly the race under test.
+sys.modules is restored after loading so stubs cannot leak into other
+test files.
+"""
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import pathlib
+import sys
+import threading
+import types
+
+_DIR = (
+    pathlib.Path(__file__).resolve().parents[1]
+    / "custom_components"
+    / "govee_leak"
+)
+_PKG = "_govee_leak_runtime_test"
+
+_STUB_NAMES = [
+    "homeassistant",
+    "homeassistant.config_entries",
+    "homeassistant.core",
+    "homeassistant.helpers",
+    "homeassistant.helpers.dispatcher",
+    "homeassistant.helpers.event",
+    _PKG,
+    f"{_PKG}.api",
+    f"{_PKG}.const",
+    f"{_PKG}.iot",
+    f"{_PKG}.protocol",
+    f"{_PKG}.runtime",
+]
+_saved_modules = {name: sys.modules.get(name) for name in _STUB_NAMES}
+
+
+def _stub(name: str, **attrs) -> types.ModuleType:
+    module = types.ModuleType(name)
+    for key, value in attrs.items():
+        setattr(module, key, value)
+    sys.modules[name] = module
+    return module
+
+
+_helpers = _stub("homeassistant.helpers")
+_stub("homeassistant")
+_stub("homeassistant.config_entries", ConfigEntry=object)
+_stub("homeassistant.core", HomeAssistant=object, callback=lambda func: func)
+_stub(
+    "homeassistant.helpers.dispatcher",
+    async_dispatcher_send=lambda *args: None,
+)
+_stub(
+    "homeassistant.helpers.event",
+    async_track_time_interval=lambda *args: (lambda: None),
+)
+sys.modules["homeassistant"].helpers = _helpers
+
+
+class _FakeCreds:
+    token = "token"
+
+
+class _FakeCloud:
+    """Blocking cloud fake; authenticate can be gated on an event."""
+
+    device_list_payload: dict = {"devices": []}
+    auth_gate: threading.Event | None = None
+    auth_started: threading.Event | None = None
+
+    def __init__(self, email, password) -> None:
+        pass
+
+    def authenticate(self, code=None):
+        if _FakeCloud.auth_started is not None:
+            _FakeCloud.auth_started.set()
+        if _FakeCloud.auth_gate is not None:
+            _FakeCloud.auth_gate.wait(timeout=10)
+        return _FakeCreds()
+
+    def device_list(self, token):
+        return _FakeCloud.device_list_payload
+
+
+class _FakeIotClient:
+    """MQTT fake whose start() can block in the executor thread."""
+
+    instances: list = []
+    start_gate: threading.Event | None = None
+    start_started: threading.Event | None = None
+
+    def __init__(self, creds, on_readings, on_connection=None, poll_topics=None):
+        self.on_connection = on_connection
+        self.start_completed = False
+        self.stop_calls = 0
+        self.stopped_after_start = False
+        _FakeIotClient.instances.append(self)
+
+    def start(self) -> None:
+        if _FakeIotClient.start_started is not None:
+            _FakeIotClient.start_started.set()
+        if _FakeIotClient.start_gate is not None:
+            _FakeIotClient.start_gate.wait(timeout=10)
+        self.start_completed = True
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+        self.stopped_after_start = self.start_completed
+
+    def poll_now(self) -> bool:
+        return True
+
+    def last_activity_age(self) -> float:
+        return 0.0
+
+
+_pkg = types.ModuleType(_PKG)
+_pkg.__path__ = [str(_DIR)]
+sys.modules[_PKG] = _pkg
+_stub(f"{_PKG}.api", GoveeCloud=_FakeCloud, GoveeCreds=_FakeCreds)
+_stub(f"{_PKG}.iot", GoveeIotClient=_FakeIotClient)
+
+
+def _load(name: str):
+    full = f"{_PKG}.{name}"
+    spec = importlib.util.spec_from_file_location(full, _DIR / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[full] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+const = _load("const")
+protocol = _load("protocol")
+runtime_module = _load("runtime")
+
+for _name, _original in _saved_modules.items():
+    if _original is None:
+        sys.modules.pop(_name, None)
+    else:
+        sys.modules[_name] = _original
+
+
+class _Hass:
+    def __init__(self, loop) -> None:
+        self.loop = loop
+        self.data: dict = {}
+
+    async def async_add_executor_job(self, func, *args):
+        # A real thread, like HA's executor: cancelling the awaiting
+        # task does not stop the worker.
+        return await self.loop.run_in_executor(None, func, *args)
+
+
+def _sensor_entry(device="S1", gw="GW", topic="GD/abc", sno=0):
+    return {
+        "sku": "H5059",
+        "device": device,
+        "deviceName": f"Sensor {device}",
+        "deviceExt": {
+            "deviceSettings": {
+                "sno": sno,
+                "battery": 90,
+                "gatewayInfo": {"device": gw, "sku": "H5044", "topic": topic},
+            }
+        },
+    }
+
+
+def _gateway_entry(device="GW", sku="H5044", name="Hallway Gateway"):
+    return {"sku": sku, "device": device, "deviceName": name}
+
+
+def _reset_fakes(payload) -> None:
+    _FakeCloud.device_list_payload = payload
+    _FakeCloud.auth_gate = None
+    _FakeCloud.auth_started = None
+    _FakeIotClient.instances = []
+    _FakeIotClient.start_gate = None
+    _FakeIotClient.start_started = None
+
+
+def _make_runtime(loop):
+    return runtime_module.GoveeLeakRuntime(
+        _Hass(loop), types.SimpleNamespace(entry_id="entry-1"), "e", "p"
+    )
+
+
+async def _wait_thread_event(event: threading.Event, timeout=5.0):
+    await asyncio.wait_for(
+        asyncio.get_running_loop().run_in_executor(None, event.wait, timeout),
+        timeout + 1,
+    )
+    assert event.is_set()
+
+
+# -- invalid discovery ----------------------------------------------------- #
+
+
+def test_invalid_device_list_fails_setup_instead_of_empty_account():
+    _reset_fakes({"status": 200})  # no devices key
+
+    async def _run():
+        runtime = _make_runtime(asyncio.get_running_loop())
+        try:
+            await runtime.async_setup()
+        except protocol.InvalidDeviceListError:
+            pass
+        else:  # pragma: no cover
+            raise AssertionError("setup should reject the invalid response")
+        assert runtime.states == {}
+        assert _FakeIotClient.instances == []
+
+    asyncio.run(_run())
+
+
+def test_gateway_retained_when_last_sensor_unpaired():
+    _reset_fakes(
+        {
+            "devices": [
+                _gateway_entry(sku="H5043"),
+                _sensor_entry(gw="", topic=""),
+            ]
+        }
+    )
+
+    async def _run():
+        runtime = _make_runtime(asyncio.get_running_loop())
+        await runtime.async_setup()
+        assert [g.device for g in runtime.gateways] == ["GW"]
+        assert runtime.gateways[0].sku == "H5043"
+        await runtime.async_shutdown()
+
+    asyncio.run(_run())
+
+
+# -- MQTT startup / reconnect races ---------------------------------------- #
+
+
+def test_shutdown_waits_for_mqtt_startup_before_stop():
+    """Cancelling the startup waiter must not orphan the worker.
+
+    Shutdown has to retain and wait for startup, then stop the client
+    that startup brought up -- not call stop() first and let start()
+    finish afterwards with a live client.
+    """
+    _reset_fakes({"devices": [_gateway_entry(), _sensor_entry()]})
+
+    async def _run():
+        _FakeIotClient.start_gate = threading.Event()
+        _FakeIotClient.start_started = threading.Event()
+        runtime = _make_runtime(asyncio.get_running_loop())
+        setup = asyncio.ensure_future(runtime.async_setup())
+        try:
+            await _wait_thread_event(_FakeIotClient.start_started)
+            setup.cancel()
+            try:
+                await setup
+            except asyncio.CancelledError:
+                pass
+            client = _FakeIotClient.instances[-1]
+            shutdown = asyncio.ensure_future(runtime.async_shutdown())
+            await asyncio.sleep(0.1)
+            # Startup is still blocked in the executor; shutdown must
+            # be waiting for it, not have stopped the client already.
+            assert not shutdown.done()
+            assert client.stop_calls == 0
+        finally:
+            _FakeIotClient.start_gate.set()
+        await asyncio.wait_for(shutdown, 5)
+        assert client.start_completed is True
+        assert client.stop_calls == 1
+        assert client.stopped_after_start is True
+
+    asyncio.run(_run())
+
+
+def test_inflight_reconnect_does_not_start_client_after_shutdown():
+    _reset_fakes({"devices": [_gateway_entry(), _sensor_entry()]})
+
+    async def _run():
+        runtime = _make_runtime(asyncio.get_running_loop())
+        await runtime.async_setup()
+        assert len(_FakeIotClient.instances) == 1
+
+        # Reconnect blocks in re-authentication; unload meanwhile.
+        _FakeCloud.auth_gate = threading.Event()
+        _FakeCloud.auth_started = threading.Event()
+        restart = asyncio.ensure_future(runtime._async_restart_iot(reauth=True))
+        try:
+            await _wait_thread_event(_FakeCloud.auth_started)
+            await asyncio.wait_for(runtime.async_shutdown(), 5)
+        finally:
+            _FakeCloud.auth_gate.set()
+        await asyncio.wait_for(restart, 5)
+        # No new client was started after shutdown.
+        assert len(_FakeIotClient.instances) == 1
+        assert runtime._iot is None
+
+    asyncio.run(_run())
+
+
+# -- availability ---------------------------------------------------------- #
+
+
+def test_unpaired_sensor_not_available_on_broker_connect():
+    _reset_fakes(
+        {
+            "devices": [
+                _gateway_entry(),
+                _sensor_entry("S1", sno=0),
+                _sensor_entry("S2", gw="", topic="", sno=1),
+            ]
+        }
+    )
+
+    async def _run():
+        runtime = _make_runtime(asyncio.get_running_loop())
+        await runtime.async_setup()
+        runtime._apply_connection(True)
+        assert runtime.states["S1"].available is True
+        # No gateway route: broker connectivity alone is not availability.
+        assert runtime.states["S2"].available is False
+        runtime._apply_connection(False)
+        assert runtime.states["S1"].available is False
+        await runtime.async_shutdown()
+        runtime._apply_connection(True)
+        assert runtime.states["S1"].available is False
+
+    asyncio.run(_run())

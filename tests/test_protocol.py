@@ -21,21 +21,31 @@ _DIR = (
 
 
 def _load_protocol():
-    """Load protocol.py with its relative ``from .const import`` satisfied."""
+    """Load protocol.py with its relative ``from .const import`` satisfied.
+
+    sys.modules is restored afterwards so the stub package cannot leak
+    into other test files.
+    """
     pkg_name = "_govee_leak_under_test"
-    if pkg_name not in sys.modules:
+    names = [pkg_name, f"{pkg_name}.const", f"{pkg_name}.protocol"]
+    saved = {name: sys.modules.get(name) for name in names}
+    try:
         pkg = types.ModuleType(pkg_name)
         pkg.__path__ = [str(_DIR)]
         sys.modules[pkg_name] = pkg
-    for mod in ("const", "protocol"):
-        full = f"{pkg_name}.{mod}"
-        if full in sys.modules:
-            continue
-        spec = importlib.util.spec_from_file_location(full, _DIR / f"{mod}.py")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[full] = module
-        spec.loader.exec_module(module)
-    return sys.modules[f"{pkg_name}.protocol"]
+        for mod in ("const", "protocol"):
+            full = f"{pkg_name}.{mod}"
+            spec = importlib.util.spec_from_file_location(full, _DIR / f"{mod}.py")
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[full] = module
+            spec.loader.exec_module(module)
+        return sys.modules[f"{pkg_name}.protocol"]
+    finally:
+        for name, original in saved.items():
+            if original is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = original
 
 
 protocol = _load_protocol()
@@ -257,3 +267,77 @@ def test_no_deprecated_via_device_parameter():
         assert "via_device=" not in source, path.name
         assert '"via_device"' not in source, path.name
     assert "via_device_id" in (_DIR / "entity.py").read_text()
+
+
+# -- invalid device-list responses ---------------------------------------- #
+
+
+def _assert_invalid(device_list):
+    try:
+        protocol.parse_leak_sensors(device_list)
+    except protocol.InvalidDeviceListError:
+        return
+    raise AssertionError(f"expected InvalidDeviceListError for {device_list!r}")
+
+
+def test_missing_devices_key_is_invalid_not_empty_account():
+    # A response missing `devices` must not look like an empty account:
+    # every registered device would become eligible for manual deletion.
+    _assert_invalid({})
+    _assert_invalid({"status": 200})
+    _assert_invalid({"devices": None})
+    _assert_invalid({"devices": {}})
+    _assert_invalid({"devices": ["not-a-device"]})
+    _assert_invalid({"status": 500, "devices": []})
+    _assert_invalid(None)
+    _assert_invalid([])
+
+
+def test_confirmed_empty_device_list_is_valid():
+    assert protocol.parse_leak_sensors({"devices": []}) == []
+    assert protocol.parse_gateways_from_device_list({"devices": []}) == []
+
+
+def test_leak_sensor_without_device_id_is_invalid():
+    dev = _device("AA:BB", "Kitchen", 0)
+    dev["device"] = None
+    _assert_invalid({"devices": [dev]})
+
+
+# -- gateway retention ----------------------------------------------------- #
+
+
+def test_gateway_retained_when_last_sensor_unpaired():
+    # The gateway is still listed by Govee even though no leak sensor
+    # references it any more; it stays discovered, with its model.
+    devices = {
+        "devices": [
+            {"sku": "H5043", "device": "GW", "deviceName": "Hallway Gateway"},
+            _device("AA:BB", "Kitchen", 0, gw="", topic=""),
+        ]
+    }
+    gateways = protocol.parse_gateways_from_device_list(devices)
+    assert len(gateways) == 1
+    assert gateways[0].device == "GW"
+    assert gateways[0].sku == "H5043"
+    assert gateways[0].name == "Hallway Gateway"
+
+
+def test_gateway_model_from_gateway_record_when_sensor_omits_it():
+    dev = _device("AA:BB", "Kitchen", 0)
+    dev["deviceExt"]["deviceSettings"]["gatewayInfo"]["sku"] = ""
+    devices = {
+        "devices": [
+            dev,
+            {"sku": "H5043", "device": "GW", "deviceName": "Hallway Gateway"},
+        ]
+    }
+    sensors = protocol.parse_leak_sensors(devices)
+    assert sensors[0].gateway_sku == "H5043"
+    merged = protocol.merge_gateways(
+        protocol.parse_gateways_from_device_list(devices),
+        protocol.parse_gateways(sensors),
+    )
+    assert len(merged) == 1
+    assert merged[0].sku == "H5043"
+    assert merged[0].name == "Hallway Gateway"

@@ -81,6 +81,44 @@ class Gateway:
     name: str
 
 
+class InvalidDeviceListError(ValueError):
+    """The device-list response is malformed or incomplete.
+
+    Raised instead of treating a bad response as an empty account: an
+    apparently-empty discovery would make every previously registered
+    device eligible for manual deletion (which also removes its
+    entities), so setup must fail and retry instead.
+    """
+
+
+def validate_device_list(device_list) -> list[dict]:
+    """Return the device entries, rejecting malformed responses.
+
+    A confirmed empty account is ``{"devices": []}``. Anything else --
+    a non-dict payload, a missing/non-list ``devices`` key, non-dict
+    entries, or an error status -- is invalid, not empty.
+    """
+    if not isinstance(device_list, dict):
+        raise InvalidDeviceListError(
+            f"device list response is not an object: {type(device_list).__name__}"
+        )
+    status = device_list.get("status")
+    if status not in (None, 200):
+        raise InvalidDeviceListError(
+            f"device list failed (status {status}): {device_list.get('message')}"
+        )
+    devices = device_list.get("devices")
+    if not isinstance(devices, list):
+        raise InvalidDeviceListError("device list response has no 'devices' list")
+    if not all(isinstance(d, dict) for d in devices):
+        raise InvalidDeviceListError("device list contains non-object entries")
+    return devices
+
+
+def _gateway_name(device: str, name) -> str:
+    return name or f"Govee Gateway {device[-5:]}"
+
+
 def parse_gateways(sensors) -> list[Gateway]:
     """Dedupe the gateways referenced by leak sensors, in first-seen order.
 
@@ -98,7 +136,7 @@ def parse_gateways(sensors) -> list[Gateway]:
             gateway = Gateway(
                 device=device,
                 sku=sensor.gateway_sku or "",
-                name=sensor.gateway_name or f"Govee Gateway {device[-5:]}",
+                name=_gateway_name(device, sensor.gateway_name),
             )
             gateways[device] = gateway
             continue
@@ -109,25 +147,89 @@ def parse_gateways(sensors) -> list[Gateway]:
     return list(gateways.values())
 
 
+def parse_gateways_from_device_list(device_list: dict) -> list[Gateway]:
+    """Extract every gateway the account lists, sensor or no sensor.
+
+    A gateway whose last leak sensor was unpaired is still a real device
+    on the account: it must stay registered (and not become deletable),
+    and its own record carries the model SKU even when no sensor's
+    gatewayInfo does.
+    """
+    gateways: dict[str, Gateway] = {}
+    for d in validate_device_list(device_list):
+        if d.get("sku") not in GATEWAY_SKUS:
+            continue
+        device = d.get("device")
+        if not device:
+            continue
+        gateway = gateways.get(device)
+        if gateway is None:
+            gateways[device] = Gateway(
+                device=device,
+                sku=d.get("sku") or "",
+                name=_gateway_name(device, d.get("deviceName")),
+            )
+            continue
+        if not gateway.sku and d.get("sku"):
+            gateway.sku = d["sku"]
+        if d.get("deviceName") and gateway.name.startswith("Govee Gateway "):
+            gateway.name = d["deviceName"]
+    return list(gateways.values())
+
+
+def merge_gateways(*gateway_lists) -> list[Gateway]:
+    """Merge gateway lists by device id, filling missing sku/name."""
+    merged: dict[str, Gateway] = {}
+    for gateways in gateway_lists:
+        for gateway in gateways:
+            existing = merged.get(gateway.device)
+            if existing is None:
+                merged[gateway.device] = Gateway(
+                    device=gateway.device, sku=gateway.sku, name=gateway.name
+                )
+                continue
+            if not existing.sku and gateway.sku:
+                existing.sku = gateway.sku
+            if gateway.name and existing.name.startswith("Govee Gateway "):
+                existing.name = gateway.name
+    return list(merged.values())
+
+
 def _expand(o):
     return json.loads(o) if isinstance(o, str) else o
 
 
 def parse_leak_sensors(device_list: dict) -> list[LeakSensor]:
-    """Extract H5059 leak sensors from the device-list response."""
+    """Extract H5059 leak sensors from the device-list response.
+
+    Raises InvalidDeviceListError for a malformed response rather than
+    returning an empty list that looks like an empty account.
+    """
+    devices = validate_device_list(device_list)
     # The gateway itself is also a device-list entry; keep its user-given
-    # name so the HA gateway device matches the Govee app.
-    gateway_names = {
-        d.get("device"): d.get("deviceName")
-        for d in device_list.get("devices", [])
-        if d.get("sku") in GATEWAY_SKUS and d.get("device") and d.get("deviceName")
+    # name and model so the HA gateway device matches the Govee app even
+    # when a sensor's gatewayInfo omits them.
+    gateways_by_device = {
+        g.device: g for g in parse_gateways_from_device_list(device_list)
     }
     out: list[LeakSensor] = []
-    for d in device_list.get("devices", []):
+    for d in devices:
         if d.get("sku") != LEAK_SKU:
             continue
-        ds = _expand(d["deviceExt"]["deviceSettings"]) or {}
+        if not d.get("device"):
+            raise InvalidDeviceListError("leak sensor entry has no device id")
+        try:
+            ds = _expand(d["deviceExt"]["deviceSettings"]) or {}
+        except (KeyError, TypeError, ValueError) as err:
+            raise InvalidDeviceListError(
+                f"leak sensor {d.get('device')} has no readable deviceSettings"
+            ) from err
+        if not isinstance(ds, dict):
+            raise InvalidDeviceListError(
+                f"leak sensor {d.get('device')} has invalid deviceSettings"
+            )
         gi = ds.get("gatewayInfo") or {}
+        gateway = gateways_by_device.get(gi.get("device"))
         sno = ds.get("sno")
         out.append(
             LeakSensor(
@@ -135,10 +237,14 @@ def parse_leak_sensors(device_list: dict) -> list[LeakSensor]:
                 name=d.get("deviceName") or f"Govee Leak {str(d.get('device'))[-5:]}",
                 sno=int(sno) if sno is not None else -1,
                 gateway_device=gi.get("device", ""),
-                gateway_sku=gi.get("sku", ""),
+                gateway_sku=gi.get("sku", "") or (gateway.sku if gateway else ""),
                 gateway_topic=gi.get("topic", ""),
                 battery=ds.get("battery"),
-                gateway_name=gateway_names.get(gi.get("device"), ""),
+                gateway_name=(
+                    gateway.name
+                    if gateway and not gateway.name.startswith("Govee Gateway ")
+                    else ""
+                ),
             )
         )
     return out
