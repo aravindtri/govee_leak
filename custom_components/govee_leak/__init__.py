@@ -34,23 +34,43 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     try:
         await runtime.async_setup()
     except NeedsVerificationCode as err:
+        await _async_shutdown_quietly(runtime)
         # Govee wants a fresh emailed code; the user must re-authenticate.
         raise ConfigEntryAuthFailed(
             "Govee requires a new email verification code"
         ) from err
     except GoveeAuthError as err:
+        await _async_shutdown_quietly(runtime)
         raise ConfigEntryAuthFailed(str(err)) from err
     except Exception as err:  # noqa: BLE001
+        await _async_shutdown_quietly(runtime)
         # Network blips, Govee 5xx, cert decode, etc. -> let HA retry later.
         raise ConfigEntryNotReady(f"Could not connect to Govee: {err}") from err
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = runtime
 
-    _register_gateway_devices(hass, entry, runtime)
+    try:
+        _register_gateway_devices(hass, entry, runtime)
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except Exception:
+        # The MQTT client and timers are already running, and HA does not
+        # call async_unload_entry after a failed setup, so without this a
+        # retry would leave a second connection running alongside the new
+        # one. Drop the stored runtime and shut it down before re-raising.
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        await _async_shutdown_quietly(runtime)
+        raise
 
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
+
+
+async def _async_shutdown_quietly(runtime: GoveeLeakRuntime) -> None:
+    """Shut a runtime down without masking the setup error that caused it."""
+    try:
+        await runtime.async_shutdown()
+    except Exception:  # noqa: BLE001
+        _LOGGER.exception("Failed to shut down Govee leak runtime after setup error")
 
 
 def _register_gateway_devices(
@@ -85,6 +105,30 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         runtime: GoveeLeakRuntime = hass.data[DOMAIN].pop(entry.entry_id)
         await runtime.async_shutdown()
     return unload_ok
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: ConfigEntry, device_entry: dr.DeviceEntry
+) -> bool:
+    """Allow deleting a device the account no longer reports.
+
+    A replaced gateway (or a retired sensor) otherwise stays in the device
+    registry forever, with no way to remove it short of deleting the whole
+    integration. Devices still reported by the account cannot be removed:
+    they would be re-registered on the next reload anyway.
+    """
+    runtime: GoveeLeakRuntime | None = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if runtime is None:
+        # Entry not loaded: cannot tell active devices from retired ones.
+        return False
+    active = set(runtime.states)
+    active.update(
+        sensor.gateway_device for sensor in runtime.sensors if sensor.gateway_device
+    )
+    return not any(
+        identifier[0] == DOMAIN and identifier[1] in active
+        for identifier in device_entry.identifiers
+    )
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
