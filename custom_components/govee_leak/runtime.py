@@ -169,6 +169,10 @@ class GoveeLeakRuntime:
             len(self.gateways),
         )
         await self._async_start_iot(creds)
+        if self._closed:
+            # Unloaded during startup; async_shutdown owns the client
+            # and no timers should be installed on a closed runtime.
+            return
         self._cancel_reauth = async_track_time_interval(
             self.hass, self._async_reauth, REAUTH_INTERVAL
         )
@@ -208,12 +212,13 @@ class GoveeLeakRuntime:
         )
         self._iot_start_task = start_task
         await asyncio.shield(start_task)
-        if self._closed:
-            # Shutdown raced with startup and may already have stopped
-            # this client; stop() is idempotent, so make sure.
-            await self.hass.async_add_executor_job(client.stop)
-            if self._iot is client:
-                self._iot = None
+        # If unloading began during startup, do NOT stop the client
+        # here: async_shutdown is solely responsible for stopping it
+        # once unloading begins. It waits for this start task, then
+        # stops self._iot exactly once, so a stop failure reaches HA
+        # instead of being consumed here (first stop clears the
+        # client reference before raising; a second stop would no-op
+        # and report success).
 
     async def _async_reauth(self, _now=None) -> None:
         """Refresh credentials and restart the IoT connection."""
@@ -297,8 +302,13 @@ class GoveeLeakRuntime:
         try:
             await self._async_start_iot(self._creds)
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Govee IoT restart failed: %s", err)
-            self._mark_all_unavailable()
+            if not self._closed:
+                _LOGGER.warning("Govee IoT restart failed: %s", err)
+                self._mark_all_unavailable()
+            return
+        if self._closed:
+            # Unloaded during replacement startup; async_shutdown
+            # owns stopping the replacement.
             return
         _LOGGER.debug("Govee IoT stream restarted (reauth=%s)", reauth)
 

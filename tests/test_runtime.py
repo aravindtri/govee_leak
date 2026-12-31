@@ -575,3 +575,45 @@ def test_concurrent_unload_propagates_restart_stop_failure():
         assert len(_FakeIotClient.instances) == 1
 
     asyncio.run(_run())
+
+
+def test_unload_during_replacement_startup_stops_once_and_propagates():
+    """Shutdown solely owns stopping a replacement that was starting.
+
+    Blocking replacement startup, starting unload, then releasing
+    startup: stop() must run exactly once and its error must reach
+    the shutdown caller (HA), not be consumed by the startup path.
+    """
+    _reset_fakes({"devices": [_gateway_entry(), _sensor_entry()]})
+
+    async def _run():
+        runtime = _make_runtime(asyncio.get_running_loop())
+        await runtime.async_setup()
+        assert len(_FakeIotClient.instances) == 1
+
+        _FakeIotClient.start_gate = threading.Event()
+        _FakeIotClient.start_started = threading.Event()
+        restart = asyncio.ensure_future(runtime._async_restart_iot(reauth=False))
+        assert await asyncio.to_thread(
+            _FakeIotClient.start_started.wait, 5
+        )
+        assert len(_FakeIotClient.instances) == 2
+        replacement = _FakeIotClient.instances[-1]
+
+        # One-shot stop failure on the replacement.
+        _FakeIotClient.stop_error = RuntimeError("replacement stop exploded")
+        shutdown = asyncio.ensure_future(runtime.async_shutdown())
+        await asyncio.sleep(0.05)  # unload begins while startup blocked
+        _FakeIotClient.start_gate.set()
+
+        try:
+            await shutdown
+        except RuntimeError as err:
+            assert str(err) == "replacement stop exploded"
+        else:  # pragma: no cover
+            raise AssertionError("shutdown should propagate the stop failure")
+        await restart
+        assert replacement.stop_calls == 1
+        assert runtime._iot is None
+
+    asyncio.run(_run())
