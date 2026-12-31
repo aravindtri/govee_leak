@@ -7,9 +7,11 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import device_registry as dr
 
 from .api import GoveeAuthError, NeedsVerificationCode
 from .const import DOMAIN
+from .protocol import parse_gateways
 from .runtime import GoveeLeakRuntime
 
 _LOGGER = logging.getLogger(__name__)
@@ -44,9 +46,36 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = runtime
 
+    _register_gateway_devices(hass, entry, runtime)
+
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
+
+
+def _register_gateway_devices(
+    hass: HomeAssistant, entry: ConfigEntry, runtime: GoveeLeakRuntime
+) -> None:
+    """Register each gateway as its own HA device, before platforms load.
+
+    Leak sensors link to their gateway with via_device_id, which takes the
+    gateway's HA device registry id (the old identifier-tuple via_device
+    parameter is deprecated and removed in HA 2027.8), so the gateway has
+    to exist in the registry before any entity is added. The identifier
+    keeps the (DOMAIN, gateway_device) pair the old via_device pointed at.
+    """
+    registry = dr.async_get(hass)
+    for gateway in parse_gateways(runtime.sensors):
+        device_info: dict = {
+            "config_entry_id": entry.entry_id,
+            "identifiers": {(DOMAIN, gateway.device)},
+            "manufacturer": "Govee",
+            "name": gateway.name,
+        }
+        if gateway.sku:
+            device_info["model"] = gateway.sku
+        device = registry.async_get_or_create(**device_info)
+        runtime.gateway_device_ids[gateway.device] = device.id
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
