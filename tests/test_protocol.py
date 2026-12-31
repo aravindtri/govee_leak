@@ -21,21 +21,31 @@ _DIR = (
 
 
 def _load_protocol():
-    """Load protocol.py with its relative ``from .const import`` satisfied."""
+    """Load protocol.py with its relative ``from .const import`` satisfied.
+
+    sys.modules is restored afterwards so the stub package cannot leak
+    into other test files.
+    """
     pkg_name = "_govee_leak_under_test"
-    if pkg_name not in sys.modules:
+    names = [pkg_name, f"{pkg_name}.const", f"{pkg_name}.protocol"]
+    saved = {name: sys.modules.get(name) for name in names}
+    try:
         pkg = types.ModuleType(pkg_name)
         pkg.__path__ = [str(_DIR)]
         sys.modules[pkg_name] = pkg
-    for mod in ("const", "protocol"):
-        full = f"{pkg_name}.{mod}"
-        if full in sys.modules:
-            continue
-        spec = importlib.util.spec_from_file_location(full, _DIR / f"{mod}.py")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[full] = module
-        spec.loader.exec_module(module)
-    return sys.modules[f"{pkg_name}.protocol"]
+        for mod in ("const", "protocol"):
+            full = f"{pkg_name}.{mod}"
+            spec = importlib.util.spec_from_file_location(full, _DIR / f"{mod}.py")
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[full] = module
+            spec.loader.exec_module(module)
+        return sys.modules[f"{pkg_name}.protocol"]
+    finally:
+        for name, original in saved.items():
+            if original is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = original
 
 
 protocol = _load_protocol()
@@ -234,7 +244,7 @@ def test_parse_gateways_dedupes_and_skips_missing():
     assert gateways[0].name == "Hallway Gateway"
 
 
-def test_parse_gateways_fallback_name_and_multiple_gateways():
+def test_parse_gateways_unknown_name_stays_empty_until_registration():
     sensors = protocol.parse_leak_sensors(
         {
             "devices": [
@@ -245,8 +255,10 @@ def test_parse_gateways_fallback_name_and_multiple_gateways():
     )
     gateways = protocol.parse_gateways(sensors)
     assert [g.device for g in gateways] == ["GW-ONE-12345", "GW-TWO-67890"]
-    assert gateways[0].name == "Govee Gateway 12345"
-    assert gateways[1].name == "Govee Gateway 67890"
+    # No generated fallback yet: that is applied at registration, after
+    # merging, so real names are never mistaken for generated ones.
+    assert gateways[0].name == ""
+    assert gateways[1].name == ""
 
 
 def test_no_deprecated_via_device_parameter():
@@ -257,3 +269,172 @@ def test_no_deprecated_via_device_parameter():
         assert "via_device=" not in source, path.name
         assert '"via_device"' not in source, path.name
     assert "via_device_id" in (_DIR / "entity.py").read_text()
+
+
+# -- invalid device-list responses ---------------------------------------- #
+
+
+def _assert_invalid(device_list):
+    try:
+        protocol.parse_leak_sensors(device_list)
+    except protocol.InvalidDeviceListError:
+        return
+    raise AssertionError(f"expected InvalidDeviceListError for {device_list!r}")
+
+
+def test_missing_devices_key_is_invalid_not_empty_account():
+    # A response missing `devices` must not look like an empty account:
+    # every registered device would become eligible for manual deletion.
+    _assert_invalid({})
+    _assert_invalid({"status": 200})
+    _assert_invalid({"devices": None})
+    _assert_invalid({"devices": {}})
+    _assert_invalid({"devices": ["not-a-device"]})
+    _assert_invalid({"status": 500, "devices": []})
+    _assert_invalid(None)
+    _assert_invalid([])
+
+
+def test_confirmed_empty_device_list_is_valid():
+    assert protocol.parse_leak_sensors({"devices": []}) == []
+    assert protocol.parse_gateways_from_device_list({"devices": []}) == []
+
+
+def test_leak_sensor_without_device_id_is_invalid():
+    dev = _device("AA:BB", "Kitchen", 0)
+    dev["device"] = None
+    _assert_invalid({"devices": [dev]})
+
+
+# -- gateway retention ----------------------------------------------------- #
+
+
+def test_gateway_retained_when_last_sensor_unpaired():
+    # The gateway is still listed by Govee even though no leak sensor
+    # references it any more; it stays discovered, with its model.
+    devices = {
+        "devices": [
+            {"sku": "H5043", "device": "GW", "deviceName": "Hallway Gateway"},
+            _device("AA:BB", "Kitchen", 0, gw="", topic=""),
+        ]
+    }
+    gateways = protocol.parse_gateways_from_device_list(devices)
+    assert len(gateways) == 1
+    assert gateways[0].device == "GW"
+    assert gateways[0].sku == "H5043"
+    assert gateways[0].name == "Hallway Gateway"
+
+
+def test_gateway_model_from_gateway_record_when_sensor_omits_it():
+    dev = _device("AA:BB", "Kitchen", 0)
+    dev["deviceExt"]["deviceSettings"]["gatewayInfo"]["sku"] = ""
+    devices = {
+        "devices": [
+            dev,
+            {"sku": "H5043", "device": "GW", "deviceName": "Hallway Gateway"},
+        ]
+    }
+    sensors = protocol.parse_leak_sensors(devices)
+    assert sensors[0].gateway_sku == "H5043"
+    merged = protocol.merge_gateways(
+        protocol.parse_gateways_from_device_list(devices),
+        protocol.parse_gateways(sensors),
+    )
+    assert len(merged) == 1
+    assert merged[0].sku == "H5043"
+    assert merged[0].name == "Hallway Gateway"
+
+
+def test_gateway_record_without_id_is_invalid_not_empty():
+    _assert_invalid({"devices": [{"sku": "H5044"}]})
+    _assert_invalid({"devices": [{"sku": "H5044", "device": None}]})
+    _assert_invalid({"devices": [{"sku": "H5043", "device": ""}]})
+    # Other Govee devices on the account are ignored, malformed or not.
+    assert protocol.parse_leak_sensors({"devices": [{"sku": "H6008"}]}) == []
+
+
+def test_null_or_empty_sensor_settings_are_invalid():
+    for settings in (None, [], {}, "null", "[]"):
+        dev = _device("AA:BB", "Kitchen", 0)
+        dev["deviceExt"]["deviceSettings"] = settings
+        _assert_invalid({"devices": [dev]})
+    dev = _device("AA:BB", "Kitchen", 0)
+    del dev["deviceExt"]
+    _assert_invalid({"devices": [dev]})
+
+
+def test_duplicate_sensor_entry_is_invalid():
+    _assert_invalid(
+        {"devices": [_device("AA:BB", "Kitchen", 0), _device("AA:BB", "Copy", 1)]}
+    )
+
+
+def test_missing_or_invalid_sno_parses_as_unusable():
+    for sno in (None, "x", 1.5, True):
+        dev = _device("AA:BB", "Kitchen", 0)
+        dev["deviceExt"]["deviceSettings"]["sno"] = sno
+        sensors = protocol.parse_leak_sensors({"devices": [dev]})
+        # Still discovered (not deletable), but with no usable route.
+        assert sensors[0].sno == -1
+    dev = _device("AA:BB", "Kitchen", 0)
+    del dev["deviceExt"]["deviceSettings"]["sno"]
+    assert protocol.parse_leak_sensors({"devices": [dev]})[0].sno == -1
+
+
+def test_gateway_real_name_survives_merging():
+    # A user name that looks like the generated fallback must not be
+    # replaced by a generated id during merging.
+    devices = {
+        "devices": [
+            _device("AA:BB", "Kitchen", 0),
+            {"sku": "H5044", "device": "GW", "deviceName": "Govee Gateway Kitchen"},
+        ]
+    }
+    sensors = protocol.parse_leak_sensors(devices)
+    merged = protocol.merge_gateways(
+        protocol.parse_gateways(sensors),
+        protocol.parse_gateways_from_device_list(devices),
+    )
+    assert merged[0].name == "Govee Gateway Kitchen"
+    merged_reverse = protocol.merge_gateways(
+        protocol.parse_gateways_from_device_list(devices),
+        protocol.parse_gateways(sensors),
+    )
+    assert merged_reverse[0].name == "Govee Gateway Kitchen"
+
+
+def test_reported_device_ids_ignore_model_filtering():
+    devices = {
+        "devices": [
+            {"device": "S1"},  # model missing: still reported
+            {"sku": "H6008", "device": "LIGHT1"},
+            {"sku": "H5044", "device": "GW"},
+            {"sku": "H5059"},  # no id: nothing to protect
+        ]
+    }
+    assert protocol.parse_reported_device_ids(devices) == {"S1", "LIGHT1", "GW"}
+
+
+def test_sensor_gateway_id_overlap_rejected():
+    sensors = protocol.parse_leak_sensors(
+        {"devices": [_device("S1", "Kitchen", 0, gw="S1")]}
+    )
+    try:
+        protocol.validate_sensor_gateway_overlap(
+            sensors, protocol.parse_gateways(sensors)
+        )
+    except protocol.InvalidDeviceListError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("self-referencing sensor id should be rejected")
+
+
+def test_row_with_neither_id_nor_model_is_invalid():
+    _assert_invalid({"devices": [{}]})
+    _assert_invalid({"devices": [{"deviceName": "Mystery"}]})
+    _assert_invalid({"devices": [{"device": "", "sku": None}]})
+    # Genuine empty list and id-only / model-only rows remain valid.
+    assert protocol.parse_leak_sensors({"devices": []}) == []
+    assert protocol.parse_reported_device_ids(
+        {"devices": [{"device": "S1"}, {"sku": "H6008"}]}
+    ) == {"S1"}

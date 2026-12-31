@@ -27,6 +27,7 @@ async def async_setup_entry(
         entities.append(GoveeLeakBinarySensor(runtime, device))
         entities.append(GoveeLowBatteryBinarySensor(runtime, device))
     async_add_entities(entities)
+    runtime.platforms_initialized.add("binary_sensor")
 
 
 class GoveeLeakBinarySensor(GoveeLeakEntity, BinarySensorEntity):

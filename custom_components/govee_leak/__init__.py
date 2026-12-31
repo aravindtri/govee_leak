@@ -12,7 +12,7 @@ from homeassistant.helpers import device_registry as dr
 
 from .api import GoveeAuthError, NeedsVerificationCode
 from .const import DOMAIN
-from .protocol import parse_gateways
+from .protocol import merge_gateways, parse_gateways
 from .runtime import GoveeLeakRuntime
 
 _LOGGER = logging.getLogger(__name__)
@@ -55,44 +55,95 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     try:
         _register_gateway_devices(hass, entry, runtime)
+    except BaseException:
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        await _async_shutdown_quietly(runtime)
+        raise
+
+    try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        # HA can return normally even when a platform failed to start
+        # (the failure is logged, not propagated), which would report
+        # success with no leak sensors. Each platform records itself
+        # on the runtime when its setup completes; verify all of them
+        # actually initialized, and roll back + retry if not.
+        missing = {platform.value for platform in PLATFORMS} - (
+            runtime.platforms_initialized
+        )
+        if missing:
+            raise ConfigEntryNotReady(
+                f"Govee leak platforms failed to initialize: {sorted(missing)}"
+            )
     except BaseException:
         # The MQTT client and timers are already running, and HA does not
         # call async_unload_entry after a failed setup, so without this a
         # retry would leave a second connection running alongside the new
-        # one. Drop the stored runtime and shut it down before re-raising.
+        # one. Some platforms may also have loaded before the failure or
+        # cancellation: their entities are attached to this runtime, and
+        # HA rejects setting the same entry up again while they remain,
+        # so unload whatever started. Runtime shutdown is guaranteed in
+        # the finally even if unloading platforms fails.
         # BaseException, not Exception: cancellation of platform setup
         # raises asyncio.CancelledError, which must clean up the same way.
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
-        await _async_shutdown_quietly(runtime)
+        try:
+            await _async_unload_platforms_quietly(hass, entry)
+        finally:
+            await _async_shutdown_quietly(runtime)
         raise
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
 
 
-async def _async_shutdown_quietly(runtime: GoveeLeakRuntime) -> None:
-    """Shut a runtime down without masking the setup error that caused it.
+async def _async_cleanup_quietly(coro, description: str):
+    """Run cleanup without masking the setup error that caused it.
 
-    The shutdown is shielded: if setup was cancelled, awaiting it directly
-    would raise CancelledError again before the MQTT client and timers are
-    stopped. Cancellation is re-raised once cleanup has finished, so the
-    caller still sees the setup as cancelled.
+    The cleanup is shielded: if setup was cancelled, awaiting it directly
+    would raise CancelledError again before it finishes. Cancellation is
+    re-raised once cleanup has finished, so the caller still sees the
+    setup as cancelled. Ordinary cleanup failures are logged, not raised,
+    so the original setup error is the one that propagates.
     """
-    shutdown = asyncio.ensure_future(runtime.async_shutdown())
+    task = asyncio.ensure_future(coro)
     cancelled = False
-    while not shutdown.done():
+    result = None
+    while not task.done():
         try:
-            await asyncio.shield(shutdown)
+            result = await asyncio.shield(task)
         except asyncio.CancelledError:
             cancelled = True
         except Exception:  # noqa: BLE001
-            _LOGGER.exception(
-                "Failed to shut down Govee leak runtime after setup error"
-            )
+            _LOGGER.exception("Failed to %s after setup error", description)
             break
     if cancelled:
+        # Cancellation that arrived during cleanup (e.g. after an
+        # ordinary setup error) must not be swallowed by returning
+        # the cleanup result.
         raise asyncio.CancelledError
+    return result
+
+
+async def _async_shutdown_quietly(runtime: GoveeLeakRuntime) -> None:
+    """Shut a runtime down after a failed or cancelled setup."""
+    await _async_cleanup_quietly(
+        runtime.async_shutdown(), "shut down Govee leak runtime"
+    )
+
+
+async def _async_unload_platforms_quietly(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> None:
+    """Unload any platforms that started during a failed setup."""
+    unload_ok = await _async_cleanup_quietly(
+        hass.config_entries.async_unload_platforms(entry, PLATFORMS),
+        "unload Govee leak platforms",
+    )
+    if unload_ok is False:
+        _LOGGER.warning(
+            "Some Govee leak platforms failed to unload after setup error; "
+            "shutting the runtime down anyway"
+        )
 
 
 def _register_gateway_devices(
@@ -107,12 +158,12 @@ def _register_gateway_devices(
     keeps the (DOMAIN, gateway_device) pair the old via_device pointed at.
     """
     registry = dr.async_get(hass)
-    for gateway in parse_gateways(runtime.sensors):
+    for gateway in merge_gateways(runtime.gateways, parse_gateways(runtime.sensors)):
         device_info: dict = {
             "config_entry_id": entry.entry_id,
             "identifiers": {(DOMAIN, gateway.device)},
             "manufacturer": "Govee",
-            "name": gateway.name,
+            "name": gateway.name or f"Govee Gateway {gateway.device[-5:]}",
         }
         if gateway.sku:
             device_info["model"] = gateway.sku
@@ -144,6 +195,10 @@ async def async_remove_config_entry_device(
         # Entry not loaded: cannot tell active devices from retired ones.
         return False
     active = set(runtime.states)
+    # Reported ids are protected even if model filtering skipped the
+    # record (e.g. its sku went missing).
+    active.update(runtime.reported_device_ids)
+    active.update(gateway.device for gateway in runtime.gateways)
     active.update(
         sensor.gateway_device for sensor in runtime.sensors if sensor.gateway_device
     )

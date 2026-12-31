@@ -19,6 +19,7 @@ async def async_setup_entry(
     """Set up the Govee leak refresh button."""
     runtime: GoveeLeakRuntime = hass.data[DOMAIN][entry.entry_id]
     async_add_entities([GoveeRefreshButton(runtime, entry.entry_id)])
+    runtime.platforms_initialized.add("button")
 
 
 class GoveeRefreshButton(ButtonEntity):

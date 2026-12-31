@@ -26,6 +26,7 @@ async def async_setup_entry(
     async_add_entities(
         GoveeBatterySensor(runtime, device) for device in runtime.states
     )
+    runtime.platforms_initialized.add("sensor")
 
 
 class GoveeBatterySensor(GoveeLeakEntity, SensorEntity):
