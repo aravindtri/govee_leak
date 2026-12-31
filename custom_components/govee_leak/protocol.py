@@ -112,6 +112,17 @@ def validate_device_list(device_list) -> list[dict]:
         raise InvalidDeviceListError("device list response has no 'devices' list")
     if not all(isinstance(d, dict) for d in devices):
         raise InvalidDeviceListError("device list contains non-object entries")
+    for d in devices:
+        if not (
+            (isinstance(d.get("device"), str) and d["device"])
+            or (isinstance(d.get("sku"), str) and d["sku"])
+        ):
+            # A row with neither an id nor a model is malformed, not an
+            # empty account: accepting it would make previously
+            # registered devices eligible for manual deletion.
+            raise InvalidDeviceListError(
+                "device list entry has neither a device id nor a model"
+            )
     return devices
 
 

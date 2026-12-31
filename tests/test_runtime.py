@@ -428,3 +428,38 @@ def test_sensor_gateway_shared_id_rejected_in_discovery():
         assert _FakeIotClient.instances == []
 
     asyncio.run(_run())
+
+
+def test_restart_stop_failure_marks_unavailable_and_recovers():
+    """A stop() failure during restart must not strand stale readings.
+
+    Cert cleanup can raise after disconnect; the replacement client
+    must still start, sensors must not stay marked available on the
+    last reading, and the next retry must recover.
+    """
+    _reset_fakes({"devices": [_gateway_entry(), _sensor_entry()]})
+
+    async def _run():
+        runtime = _make_runtime(asyncio.get_running_loop())
+        await runtime.async_setup()
+        runtime._apply_connection(True)
+        assert runtime.states["S1"].available is True
+        runtime.states["S1"].leak = False
+
+        _FakeIotClient.stop_error = RuntimeError("cert cleanup exploded")
+        await runtime._async_restart_iot(reauth=False)
+        # Replacement started despite the stop failure, and the stale
+        # "dry" reading is no longer marked available/current.
+        assert len(_FakeIotClient.instances) == 2
+        assert runtime._iot is _FakeIotClient.instances[-1]
+        assert runtime.states["S1"].available is False
+
+        # Next retry recovers cleanly.
+        _FakeIotClient.stop_error = None
+        await runtime._async_restart_iot(reauth=False)
+        assert len(_FakeIotClient.instances) == 3
+        runtime._apply_connection(True)
+        assert runtime.states["S1"].available is True
+        await runtime.async_shutdown()
+
+    asyncio.run(_run())

@@ -427,3 +427,14 @@ def test_sensor_gateway_id_overlap_rejected():
         pass
     else:  # pragma: no cover
         raise AssertionError("self-referencing sensor id should be rejected")
+
+
+def test_row_with_neither_id_nor_model_is_invalid():
+    _assert_invalid({"devices": [{}]})
+    _assert_invalid({"devices": [{"deviceName": "Mystery"}]})
+    _assert_invalid({"devices": [{"device": "", "sku": None}]})
+    # Genuine empty list and id-only / model-only rows remain valid.
+    assert protocol.parse_leak_sensors({"devices": []}) == []
+    assert protocol.parse_reported_device_ids(
+        {"devices": [{"device": "S1"}, {"sku": "H6008"}]}
+    ) == {"S1"}

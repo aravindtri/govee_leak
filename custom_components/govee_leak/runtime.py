@@ -77,6 +77,9 @@ class GoveeLeakRuntime:
         # the executor worker, so shutdown must wait for startup to
         # finish before calling stop().
         self._iot_start_task: asyncio.Task | None = None
+        # Same for a restart's stop of the old client, so shutdown can
+        # wait for it even if the restart waiter was cancelled.
+        self._iot_stop_task: asyncio.Task | None = None
         # Serializes watchdog/reauth/manual restarts so two cannot
         # interleave stop/start and orphan a client.
         self._restart_lock = asyncio.Lock()
@@ -217,9 +220,29 @@ class GoveeLeakRuntime:
         if self._closed:
             # Unloaded while re-authenticating: do not start a new client.
             return
+        # The old client is going away either way, and an intentional
+        # disconnect suppresses the offline notification -- so mark
+        # sensors unavailable now rather than leaving the last reading
+        # looking current if anything below fails.
+        self._mark_all_unavailable()
         if self._iot is not None:
-            await self.hass.async_add_executor_job(self._iot.stop)
-            self._iot = None
+            old_client, self._iot = self._iot, None
+            try:
+                stop_task = asyncio.ensure_future(
+                    self.hass.async_add_executor_job(old_client.stop)
+                )
+                self._iot_stop_task = stop_task
+                await asyncio.shield(stop_task)
+            except Exception as err:  # noqa: BLE001
+                # E.g. cert cleanup raising after disconnect. The old
+                # client is already disconnected; log and still start
+                # the replacement instead of leaving stale readings
+                # marked available with no client running.
+                _LOGGER.warning(
+                    "Govee IoT stop failed during restart: %s; "
+                    "starting replacement client anyway",
+                    err,
+                )
         if self._closed:
             return
         try:
@@ -315,7 +338,7 @@ class GoveeLeakRuntime:
 
     def _mark_all_unavailable(self) -> None:
         """Flag every sensor unavailable (called from the HA loop)."""
-        self._handle_connection_threadsafe(False)
+        self._apply_connection(False)
 
     async def _async_wait_shielded(
         self, task: asyncio.Task
@@ -364,6 +387,17 @@ class GoveeLeakRuntime:
             if start_error is not None:
                 _LOGGER.warning(
                     "Govee IoT startup failed during shutdown: %s", start_error
+                )
+        restart_stop = self._iot_stop_task
+        if restart_stop is not None:
+            stop_cancelled, restart_stop_error = await self._async_wait_shielded(
+                restart_stop
+            )
+            cancelled = stop_cancelled or cancelled
+            if restart_stop_error is not None:
+                _LOGGER.warning(
+                    "Govee IoT stop failed during shutdown: %s",
+                    restart_stop_error,
                 )
         iot = self._iot
         self._iot = None
