@@ -80,6 +80,20 @@ class GoveeLeakRuntime:
         # Same for a restart's stop of the old client, so shutdown can
         # wait for it even if the restart waiter was cancelled.
         self._iot_stop_task: asyncio.Task | None = None
+        # Retained restart tasks: cancelling the caller (a manual
+        # refresh, say) must not skip the replacement client and leave
+        # monitoring offline. A restart finishes independently unless
+        # the entry is unloading (async_shutdown sets _closed, and the
+        # restart checks it before starting a replacement).
+        self._restart_tasks: set[asyncio.Task] = set()
+        # Callback generation: each client gets one, retiring a client
+        # invalidates it, so queued readings/connection callbacks from
+        # a retired client cannot make sensors appear live again.
+        self._iot_generation = 0
+        # A stop failure from a restart that shutdown depended on
+        # (unloading skipped the replacement): shutdown propagates it
+        # instead of reporting a clean unload.
+        self._shutdown_stop_error: Exception | None = None
         # Serializes watchdog/reauth/manual restarts so two cannot
         # interleave stop/start and orphan a client.
         self._restart_lock = asyncio.Lock()
@@ -172,10 +186,16 @@ class GoveeLeakRuntime:
                 if s.sensor.gateway_topic
             }
         )
+        self._iot_generation += 1
+        generation = self._iot_generation
         client = GoveeIotClient(
             creds,
-            on_readings=self._handle_readings_threadsafe,
-            on_connection=self._handle_connection_threadsafe,
+            on_readings=lambda gateway, readings, gen=generation: (
+                self._handle_readings_threadsafe(gateway, readings, gen)
+            ),
+            on_connection=lambda connected, gen=generation: (
+                self._handle_connection_threadsafe(connected, gen)
+            ),
             poll_topics=poll_topics,
         )
         self._iot = client
@@ -200,7 +220,22 @@ class GoveeLeakRuntime:
         await self._async_restart_iot(reauth=True)
 
     async def _async_restart_iot(self, *, reauth: bool) -> None:
-        """Tear down and restart the IoT stream, optionally re-authenticating."""
+        """Tear down and restart the IoT stream, optionally re-authenticating.
+
+        The restart runs as a retained task shielded from the caller:
+        cancelling a manual refresh must not stop the old client and
+        then skip its replacement, leaving monitoring offline (the
+        watchdog and refresh both no-op with no client). It still
+        stops short of starting a replacement if the entry unloads.
+        """
+        task = asyncio.ensure_future(
+            self._async_restart_iot_serialized(reauth=reauth)
+        )
+        self._restart_tasks.add(task)
+        task.add_done_callback(self._restart_tasks.discard)
+        await asyncio.shield(task)
+
+    async def _async_restart_iot_serialized(self, *, reauth: bool) -> None:
         async with self._restart_lock:
             await self._async_restart_iot_locked(reauth=reauth)
 
@@ -225,25 +260,39 @@ class GoveeLeakRuntime:
         # sensors unavailable now rather than leaving the last reading
         # looking current if anything below fails.
         self._mark_all_unavailable()
+        stop_error: Exception | None = None
         if self._iot is not None:
             old_client, self._iot = self._iot, None
+            # Invalidate the old client's callbacks before stopping it:
+            # queued readings must not restore availability before the
+            # replacement connects, especially if disconnect fails.
+            self._iot_generation += 1
+            stop_task = asyncio.ensure_future(
+                self.hass.async_add_executor_job(old_client.stop)
+            )
+            self._iot_stop_task = stop_task
             try:
-                stop_task = asyncio.ensure_future(
-                    self.hass.async_add_executor_job(old_client.stop)
-                )
-                self._iot_stop_task = stop_task
                 await asyncio.shield(stop_task)
             except Exception as err:  # noqa: BLE001
                 # E.g. cert cleanup raising after disconnect. The old
                 # client is already disconnected; log and still start
                 # the replacement instead of leaving stale readings
                 # marked available with no client running.
+                stop_error = err
                 _LOGGER.warning(
                     "Govee IoT stop failed during restart: %s; "
                     "starting replacement client anyway",
                     err,
                 )
+            finally:
+                if self._iot_stop_task is stop_task:
+                    self._iot_stop_task = None
         if self._closed:
+            # Unloading skipped the replacement, so shutdown depended
+            # on this stop: hand its failure to async_shutdown instead
+            # of letting unload report success.
+            if stop_error is not None:
+                self._shutdown_stop_error = stop_error
             return
         try:
             await self._async_start_iot(self._creds)
@@ -290,16 +339,30 @@ class GoveeLeakRuntime:
 
     # -- threadsafe bridges (called from the paho thread) ----------------- #
     def _handle_readings_threadsafe(
-        self, gateway: str, readings: list[SensorReading]
+        self, gateway: str, readings: list[SensorReading], generation: int
     ) -> None:
-        self.hass.loop.call_soon_threadsafe(self._apply_readings, gateway, readings)
+        self.hass.loop.call_soon_threadsafe(
+            self._apply_readings, gateway, readings, generation
+        )
 
-    def _handle_connection_threadsafe(self, connected: bool) -> None:
-        self.hass.loop.call_soon_threadsafe(self._apply_connection, connected)
+    def _handle_connection_threadsafe(
+        self, connected: bool, generation: int
+    ) -> None:
+        self.hass.loop.call_soon_threadsafe(
+            self._apply_connection, connected, generation
+        )
 
     @callback
-    def _apply_readings(self, gateway: str, readings: list[SensorReading]) -> None:
+    def _apply_readings(
+        self,
+        gateway: str,
+        readings: list[SensorReading],
+        generation: int | None = None,
+    ) -> None:
         if self._closed:
+            return
+        if generation is not None and generation != self._iot_generation:
+            # Queued callback from a retired client.
             return
         for reading in readings:
             device = self._route.get((gateway, reading.sno))
@@ -317,7 +380,12 @@ class GoveeLeakRuntime:
             async_dispatcher_send(self.hass, f"{SIGNAL_UPDATE}_{device}")
 
     @callback
-    def _apply_connection(self, connected: bool) -> None:
+    def _apply_connection(
+        self, connected: bool, generation: int | None = None
+    ) -> None:
+        if generation is not None and generation != self._iot_generation:
+            # Queued callback from a retired client.
+            return
         for device, state in self.states.items():
             # Broker connectivity alone does not make a sensor available:
             # it needs a valid, unique route (gateway + sensor index)
@@ -388,6 +456,11 @@ class GoveeLeakRuntime:
                 _LOGGER.warning(
                     "Govee IoT startup failed during shutdown: %s", start_error
                 )
+        # A restart in its stop phase: with _closed set it skips the
+        # replacement, so shutdown depends on that stop and waits for
+        # it. (A restart still re-authenticating is not waited on --
+        # it checks _closed afterwards and starts nothing; waiting
+        # would hang unload on a slow cloud call.)
         restart_stop = self._iot_stop_task
         if restart_stop is not None:
             stop_cancelled, restart_stop_error = await self._async_wait_shielded(
@@ -395,10 +468,10 @@ class GoveeLeakRuntime:
             )
             cancelled = stop_cancelled or cancelled
             if restart_stop_error is not None:
-                _LOGGER.warning(
-                    "Govee IoT stop failed during shutdown: %s",
-                    restart_stop_error,
-                )
+                # Shutdown depended on this stop (no replacement was
+                # started); propagate below instead of hiding it.
+                if self._shutdown_stop_error is None:
+                    self._shutdown_stop_error = restart_stop_error  # type: ignore[assignment]
         iot = self._iot
         self._iot = None
         stop_error = None
@@ -410,6 +483,8 @@ class GoveeLeakRuntime:
                 stop_task
             )
             cancelled = stop_cancelled or cancelled
+        if stop_error is None:
+            stop_error = self._shutdown_stop_error
         if cancelled:
             raise asyncio.CancelledError from stop_error
         if stop_error is not None:

@@ -95,10 +95,13 @@ try:
         instances: list = []
         start_gate: threading.Event | None = None
         stop_error: Exception | None = None
+        stop_gate: threading.Event | None = None
+        stop_started: threading.Event | None = None
         start_started: threading.Event | None = None
 
         def __init__(self, creds, on_readings, on_connection=None, poll_topics=None):
             self.on_connection = on_connection
+            self.on_readings = on_readings
             self.start_completed = False
             self.stop_calls = 0
             self.stopped_after_start = False
@@ -114,6 +117,10 @@ try:
         def stop(self) -> None:
             self.stop_calls += 1
             self.stopped_after_start = self.start_completed
+            if _FakeIotClient.stop_started is not None:
+                _FakeIotClient.stop_started.set()
+            if _FakeIotClient.stop_gate is not None:
+                _FakeIotClient.stop_gate.wait(timeout=10)
             if _FakeIotClient.stop_error is not None:
                 raise _FakeIotClient.stop_error
 
@@ -189,6 +196,8 @@ def _reset_fakes(payload) -> None:
     _FakeIotClient.instances = []
     _FakeIotClient.start_gate = None
     _FakeIotClient.stop_error = None
+    _FakeIotClient.stop_gate = None
+    _FakeIotClient.stop_started = None
     _FakeIotClient.start_started = None
 
 
@@ -461,5 +470,108 @@ def test_restart_stop_failure_marks_unavailable_and_recovers():
         runtime._apply_connection(True)
         assert runtime.states["S1"].available is True
         await runtime.async_shutdown()
+
+    asyncio.run(_run())
+
+
+def test_cancelled_refresh_still_starts_replacement():
+    """Cancelling the caller mid-stop must not leave monitoring offline."""
+    _reset_fakes({"devices": [_gateway_entry(), _sensor_entry()]})
+
+    async def _run():
+        runtime = _make_runtime(asyncio.get_running_loop())
+        await runtime.async_setup()
+        runtime._apply_connection(True)
+        assert runtime.states["S1"].available is True
+
+        _FakeIotClient.stop_gate = threading.Event()
+        _FakeIotClient.stop_started = threading.Event()
+        refresh = asyncio.ensure_future(runtime._async_restart_iot(reauth=False))
+        assert await asyncio.to_thread(
+            _FakeIotClient.stop_started.wait, 5
+        )
+        refresh.cancel()
+        try:
+            await refresh
+        except asyncio.CancelledError:
+            pass
+        _FakeIotClient.stop_gate.set()
+
+        # The retained restart finishes independently of the caller.
+        for _ in range(100):
+            if len(_FakeIotClient.instances) == 2:
+                break
+            await asyncio.sleep(0.02)
+        assert len(_FakeIotClient.instances) == 2
+        assert runtime._iot is _FakeIotClient.instances[-1]
+        assert runtime.states["S1"].available is False
+        await runtime.async_shutdown()
+
+    asyncio.run(_run())
+
+
+def test_retired_client_callbacks_are_ignored():
+    _reset_fakes({"devices": [_gateway_entry(), _sensor_entry()]})
+
+    async def _run():
+        runtime = _make_runtime(asyncio.get_running_loop())
+        await runtime.async_setup()
+        old_client = _FakeIotClient.instances[-1]
+        runtime._apply_connection(True)
+        assert runtime.states["S1"].available is True
+
+        await runtime._async_restart_iot(reauth=False)
+        new_client = _FakeIotClient.instances[-1]
+        assert new_client is not old_client
+        assert runtime.states["S1"].available is False
+
+        # Queued callbacks from the retired client must not revive it.
+        reading = protocol.SensorReading(sno=0, leak=True, battery=50)
+        old_client.on_readings("GW", [reading])
+        old_client.on_connection(True)
+        await asyncio.sleep(0.05)
+        assert runtime.states["S1"].available is False
+        assert runtime.states["S1"].leak is None
+
+        # The current client's callbacks still apply.
+        new_client.on_connection(True)
+        await asyncio.sleep(0.05)
+        assert runtime.states["S1"].available is True
+        new_client.on_readings("GW", [reading])
+        await asyncio.sleep(0.05)
+        assert runtime.states["S1"].leak is True
+        await runtime.async_shutdown()
+
+    asyncio.run(_run())
+
+
+def test_concurrent_unload_propagates_restart_stop_failure():
+    """Shutdown depending on an in-flight restart stop must not hide it."""
+    _reset_fakes({"devices": [_gateway_entry(), _sensor_entry()]})
+
+    async def _run():
+        runtime = _make_runtime(asyncio.get_running_loop())
+        await runtime.async_setup()
+
+        _FakeIotClient.stop_gate = threading.Event()
+        _FakeIotClient.stop_started = threading.Event()
+        _FakeIotClient.stop_error = RuntimeError("cert cleanup exploded")
+        restart = asyncio.ensure_future(runtime._async_restart_iot(reauth=False))
+        assert await asyncio.to_thread(
+            _FakeIotClient.stop_started.wait, 5
+        )
+        shutdown = asyncio.ensure_future(runtime.async_shutdown())
+        await asyncio.sleep(0.05)  # let shutdown set _closed and wait
+        _FakeIotClient.stop_gate.set()
+
+        try:
+            await shutdown
+        except RuntimeError as err:
+            assert str(err) == "cert cleanup exploded"
+        else:  # pragma: no cover
+            raise AssertionError("shutdown should propagate the stop failure")
+        await restart
+        # Unloading skipped the replacement.
+        assert len(_FakeIotClient.instances) == 1
 
     asyncio.run(_run())
