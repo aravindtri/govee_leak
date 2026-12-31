@@ -392,3 +392,39 @@ def test_failed_stop_surfaces_instead_of_clean_unload():
             raise AssertionError("shutdown should surface the stop failure")
 
     asyncio.run(_run())
+
+
+def test_missing_model_record_still_protects_reported_id():
+    _reset_fakes({"devices": [{"device": "S1"}]})
+
+    async def _run():
+        runtime = _make_runtime(asyncio.get_running_loop())
+        await runtime.async_setup()
+        assert runtime.states == {}
+        assert runtime.reported_device_ids == {"S1"}
+        await runtime.async_shutdown()
+
+    asyncio.run(_run())
+
+
+def test_sensor_gateway_shared_id_rejected_in_discovery():
+    _reset_fakes(
+        {
+            "devices": [
+                _gateway_entry(device="S1"),
+                _sensor_entry("S1", gw="S1", sno=0),
+            ]
+        }
+    )
+
+    async def _run():
+        runtime = _make_runtime(asyncio.get_running_loop())
+        try:
+            await runtime.async_setup()
+        except protocol.InvalidDeviceListError:
+            pass
+        else:  # pragma: no cover
+            raise AssertionError("overlapping sensor/gateway id should fail")
+        assert _FakeIotClient.instances == []
+
+    asyncio.run(_run())

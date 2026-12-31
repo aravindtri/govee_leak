@@ -22,6 +22,8 @@ from .protocol import (
     parse_gateways,
     parse_gateways_from_device_list,
     parse_leak_sensors,
+    parse_reported_device_ids,
+    validate_sensor_gateway_overlap,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -86,6 +88,9 @@ class GoveeLeakRuntime:
         # leak sensor was unpaired. Registered as HA devices and kept
         # out of manual deletion while the account still reports them.
         self.gateways: list[Gateway] = []
+        # Every device id the account reports, model or no model.
+        # Protected from manual deletion independently of filtering.
+        self.reported_device_ids: set[str] = set()
         # Govee gateway device id -> HA device registry id. Filled by
         # async_setup_entry (gateway devices are registered before the
         # platforms load) so entities can link with via_device_id.
@@ -118,6 +123,8 @@ class GoveeLeakRuntime:
             parse_gateways_from_device_list(device_list),
             parse_gateways(sensors),
         )
+        validate_sensor_gateway_overlap(sensors, self.gateways)
+        self.reported_device_ids = parse_reported_device_ids(device_list)
         for sensor in sensors:
             self.states[sensor.device] = SensorState(
                 sensor=sensor, battery=sensor.battery

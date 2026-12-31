@@ -190,23 +190,33 @@ class GoveeIotClient:
             _LOGGER.exception("Error dispatching Govee readings")
 
     def stop(self) -> None:
+        """Stop the MQTT client, attempting every teardown step.
+
+        loop_stop(), disconnect() and cert cleanup are each attempted
+        even if an earlier one raises, and unexpected failures are
+        raised to the caller instead of swallowed -- otherwise unload
+        can report success while the client is still connected.
+        """
         # Set the flag before taking the lock so a start() waiting on
         # the lock sees it and aborts; the lock then serializes the
         # actual teardown with any start() already in progress.
         self._stop.set()
+        errors: list[Exception] = []
         with self._lifecycle_lock:
             self._connected = False
-            if self._client is not None:
-                try:
-                    self._client.loop_stop()
-                    self._client.disconnect()
-                except Exception:  # noqa: BLE001
-                    pass
-                self._client = None
+            client, self._client = self._client, None
+            if client is not None:
+                for operation in (client.loop_stop, client.disconnect):
+                    try:
+                        operation()
+                    except Exception as err:  # noqa: BLE001
+                        errors.append(err)
             for path in (self._cert_file, self._key_file):
                 if path and os.path.exists(path):
                     try:
                         os.unlink(path)
-                    except OSError:
-                        pass
+                    except OSError as err:
+                        errors.append(err)
             self._cert_file = self._key_file = None
+        if errors:
+            raise errors[0]

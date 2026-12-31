@@ -195,6 +195,9 @@ async def async_remove_config_entry_device(
         # Entry not loaded: cannot tell active devices from retired ones.
         return False
     active = set(runtime.states)
+    # Reported ids are protected even if model filtering skipped the
+    # record (e.g. its sku went missing).
+    active.update(runtime.reported_device_ids)
     active.update(gateway.device for gateway in runtime.gateways)
     active.update(
         sensor.gateway_device for sensor in runtime.sensors if sensor.gateway_device

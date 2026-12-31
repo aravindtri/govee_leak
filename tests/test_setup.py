@@ -164,6 +164,7 @@ try:
             self.gateways: list = []
             self.gateway_device_ids: dict = {}
             self.platforms_initialized: set = set()
+            self.reported_device_ids: set = set()
             self.shutdown_calls = 0
             _FakeRuntime.instances.append(self)
 
@@ -434,6 +435,7 @@ def test_remove_config_entry_device_only_for_retired_devices():
     runtime = _FakeRuntime(None, None, "e", "p")
     runtime.states = {"S1": _SensorState(sensor=_sensor("S1"))}
     runtime.gateways = [protocol.Gateway("GW-ONLY", "H5043", "Hallway Gateway")]
+    runtime.reported_device_ids = {"S1", "GW-ONLY", "NO-MODEL"}
     hass = _Hass(_Registry())
     hass.data[const.DOMAIN] = {"entry-1": runtime}
     entry = _entry()
@@ -448,6 +450,7 @@ def test_remove_config_entry_device_only_for_retired_devices():
 
     assert removable("GW1") is False  # gateway still in use
     assert removable("GW-ONLY") is False  # listed gateway, no sensors left
+    assert removable("NO-MODEL") is False  # reported id, sku missing
     assert removable("S1") is False  # sensor still reported
     assert removable("OLD-GW") is True  # replaced gateway
     assert removable("OLD-SENSOR") is True  # retired sensor

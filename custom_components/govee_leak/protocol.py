@@ -290,3 +290,37 @@ def _parse_sno(sno) -> int:
     if isinstance(sno, str) and sno.strip().isdigit():
         return int(sno.strip())
     return -1
+
+
+def parse_reported_device_ids(device_list: dict) -> set[str]:
+    """Every device id the account reports, regardless of model.
+
+    Model filtering decides what becomes a sensor/gateway; it must not
+    decide what is protected from manual deletion. A record that loses
+    its sku (``{"device": "S1"}``) is still reported by Govee, so the
+    previously registered device must not become deletable.
+    """
+    return {
+        d["device"]
+        for d in validate_device_list(device_list)
+        if isinstance(d.get("device"), str) and d["device"]
+    }
+
+
+def validate_sensor_gateway_overlap(sensors, gateways) -> None:
+    """Reject discovery where a sensor and a gateway share an id.
+
+    HA rejects the resulting self-link (via_device_id pointing at the
+    sensor's own device) and skips the entity, while the platform
+    still reports initialized -- so this must fail discovery instead.
+    """
+    sensor_ids = {sensor.device for sensor in sensors}
+    gateway_ids = {gateway.device for gateway in gateways}
+    gateway_ids.update(
+        sensor.gateway_device for sensor in sensors if sensor.gateway_device
+    )
+    overlap = sensor_ids & gateway_ids
+    if overlap:
+        raise InvalidDeviceListError(
+            f"sensor and gateway share device id(s): {sorted(overlap)}"
+        )

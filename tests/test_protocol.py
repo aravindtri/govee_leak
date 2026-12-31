@@ -401,3 +401,29 @@ def test_gateway_real_name_survives_merging():
         protocol.parse_gateways(sensors),
     )
     assert merged_reverse[0].name == "Govee Gateway Kitchen"
+
+
+def test_reported_device_ids_ignore_model_filtering():
+    devices = {
+        "devices": [
+            {"device": "S1"},  # model missing: still reported
+            {"sku": "H6008", "device": "LIGHT1"},
+            {"sku": "H5044", "device": "GW"},
+            {"sku": "H5059"},  # no id: nothing to protect
+        ]
+    }
+    assert protocol.parse_reported_device_ids(devices) == {"S1", "LIGHT1", "GW"}
+
+
+def test_sensor_gateway_id_overlap_rejected():
+    sensors = protocol.parse_leak_sensors(
+        {"devices": [_device("S1", "Kitchen", 0, gw="S1")]}
+    )
+    try:
+        protocol.validate_sensor_gateway_overlap(
+            sensors, protocol.parse_gateways(sensors)
+        )
+    except protocol.InvalidDeviceListError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("self-referencing sensor id should be rejected")
