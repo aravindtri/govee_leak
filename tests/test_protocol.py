@@ -244,7 +244,7 @@ def test_parse_gateways_dedupes_and_skips_missing():
     assert gateways[0].name == "Hallway Gateway"
 
 
-def test_parse_gateways_fallback_name_and_multiple_gateways():
+def test_parse_gateways_unknown_name_stays_empty_until_registration():
     sensors = protocol.parse_leak_sensors(
         {
             "devices": [
@@ -255,8 +255,10 @@ def test_parse_gateways_fallback_name_and_multiple_gateways():
     )
     gateways = protocol.parse_gateways(sensors)
     assert [g.device for g in gateways] == ["GW-ONE-12345", "GW-TWO-67890"]
-    assert gateways[0].name == "Govee Gateway 12345"
-    assert gateways[1].name == "Govee Gateway 67890"
+    # No generated fallback yet: that is applied at registration, after
+    # merging, so real names are never mistaken for generated ones.
+    assert gateways[0].name == ""
+    assert gateways[1].name == ""
 
 
 def test_no_deprecated_via_device_parameter():
@@ -341,3 +343,61 @@ def test_gateway_model_from_gateway_record_when_sensor_omits_it():
     assert len(merged) == 1
     assert merged[0].sku == "H5043"
     assert merged[0].name == "Hallway Gateway"
+
+
+def test_gateway_record_without_id_is_invalid_not_empty():
+    _assert_invalid({"devices": [{"sku": "H5044"}]})
+    _assert_invalid({"devices": [{"sku": "H5044", "device": None}]})
+    _assert_invalid({"devices": [{"sku": "H5043", "device": ""}]})
+    # Other Govee devices on the account are ignored, malformed or not.
+    assert protocol.parse_leak_sensors({"devices": [{"sku": "H6008"}]}) == []
+
+
+def test_null_or_empty_sensor_settings_are_invalid():
+    for settings in (None, [], {}, "null", "[]"):
+        dev = _device("AA:BB", "Kitchen", 0)
+        dev["deviceExt"]["deviceSettings"] = settings
+        _assert_invalid({"devices": [dev]})
+    dev = _device("AA:BB", "Kitchen", 0)
+    del dev["deviceExt"]
+    _assert_invalid({"devices": [dev]})
+
+
+def test_duplicate_sensor_entry_is_invalid():
+    _assert_invalid(
+        {"devices": [_device("AA:BB", "Kitchen", 0), _device("AA:BB", "Copy", 1)]}
+    )
+
+
+def test_missing_or_invalid_sno_parses_as_unusable():
+    for sno in (None, "x", 1.5, True):
+        dev = _device("AA:BB", "Kitchen", 0)
+        dev["deviceExt"]["deviceSettings"]["sno"] = sno
+        sensors = protocol.parse_leak_sensors({"devices": [dev]})
+        # Still discovered (not deletable), but with no usable route.
+        assert sensors[0].sno == -1
+    dev = _device("AA:BB", "Kitchen", 0)
+    del dev["deviceExt"]["deviceSettings"]["sno"]
+    assert protocol.parse_leak_sensors({"devices": [dev]})[0].sno == -1
+
+
+def test_gateway_real_name_survives_merging():
+    # A user name that looks like the generated fallback must not be
+    # replaced by a generated id during merging.
+    devices = {
+        "devices": [
+            _device("AA:BB", "Kitchen", 0),
+            {"sku": "H5044", "device": "GW", "deviceName": "Govee Gateway Kitchen"},
+        ]
+    }
+    sensors = protocol.parse_leak_sensors(devices)
+    merged = protocol.merge_gateways(
+        protocol.parse_gateways(sensors),
+        protocol.parse_gateways_from_device_list(devices),
+    )
+    assert merged[0].name == "Govee Gateway Kitchen"
+    merged_reverse = protocol.merge_gateways(
+        protocol.parse_gateways_from_device_list(devices),
+        protocol.parse_gateways(sensors),
+    )
+    assert merged_reverse[0].name == "Govee Gateway Kitchen"

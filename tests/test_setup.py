@@ -74,140 +74,143 @@ def _device_info(**kwargs):
     return kwargs
 
 
-_stub("homeassistant")
-_stub("homeassistant.config_entries", ConfigEntry=object)
-_stub(
-    "homeassistant.const",
-    CONF_EMAIL="email",
-    CONF_PASSWORD="password",
-    Platform=_Platform,
-)
-_stub("homeassistant.core", HomeAssistant=object, callback=lambda func: func)
-_stub(
-    "homeassistant.exceptions",
-    ConfigEntryAuthFailed=_ConfigEntryAuthFailed,
-    ConfigEntryNotReady=_ConfigEntryNotReady,
-)
-_helpers = _stub("homeassistant.helpers")
-_device_registry = _stub(
-    "homeassistant.helpers.device_registry",
-    DeviceEntry=object,
-    DeviceInfo=_device_info,
-    async_get=lambda hass: hass.registry,
-)
-_helpers.device_registry = _device_registry
-_stub(
-    "homeassistant.helpers.dispatcher",
-    async_dispatcher_connect=lambda *args: None,
-    async_dispatcher_send=lambda *args: None,
-)
-_stub("homeassistant.helpers.entity", Entity=object)
-_stub(
-    "homeassistant.helpers.event",
-    async_track_time_interval=lambda *args: None,
-)
-
-
-_loaded: set = set()
-
-
-def _load(name: str):
-    full = f"{_PKG}.{name}" if name else _PKG
-    if full in _loaded:
-        return sys.modules[full]
-    path = _DIR / ("__init__.py" if not name else f"{name}.py")
-    spec = importlib.util.spec_from_file_location(
-        full, path, submodule_search_locations=[str(_DIR)] if not name else None
+try:
+    _stub("homeassistant")
+    _stub("homeassistant.config_entries", ConfigEntry=object)
+    _stub(
+        "homeassistant.const",
+        CONF_EMAIL="email",
+        CONF_PASSWORD="password",
+        Platform=_Platform,
     )
-    # The package module itself is created below before its submodules load,
-    # so reuse it and execute __init__.py into it rather than replacing it.
-    module = sys.modules.get(full) or importlib.util.module_from_spec(spec)
-    sys.modules[full] = module
-    spec.loader.exec_module(module)
-    _loaded.add(full)
-    return module
+    _stub("homeassistant.core", HomeAssistant=object, callback=lambda func: func)
+    _stub(
+        "homeassistant.exceptions",
+        ConfigEntryAuthFailed=_ConfigEntryAuthFailed,
+        ConfigEntryNotReady=_ConfigEntryNotReady,
+    )
+    _helpers = _stub("homeassistant.helpers")
+    _device_registry = _stub(
+        "homeassistant.helpers.device_registry",
+        DeviceEntry=object,
+        DeviceInfo=_device_info,
+        async_get=lambda hass: hass.registry,
+    )
+    _helpers.device_registry = _device_registry
+    _stub(
+        "homeassistant.helpers.dispatcher",
+        async_dispatcher_connect=lambda *args: None,
+        async_dispatcher_send=lambda *args: None,
+    )
+    _stub("homeassistant.helpers.entity", Entity=object)
+    _stub(
+        "homeassistant.helpers.event",
+        async_track_time_interval=lambda *args: None,
+    )
 
 
-if _PKG not in sys.modules:
-    _pkg = types.ModuleType(_PKG)
-    _pkg.__path__ = [str(_DIR)]
-    sys.modules[_PKG] = _pkg
-
-const = _load("const")
-protocol = _load("protocol")
+    _loaded: set = set()
 
 
-@dataclass
-class _SensorState:
-    sensor: object
-    leak: bool | None = None
-    battery: int | None = None
-    available: bool = False
+    def _load(name: str):
+        full = f"{_PKG}.{name}" if name else _PKG
+        if full in _loaded:
+            return sys.modules[full]
+        path = _DIR / ("__init__.py" if not name else f"{name}.py")
+        spec = importlib.util.spec_from_file_location(
+            full, path, submodule_search_locations=[str(_DIR)] if not name else None
+        )
+        # The package module itself is created below before its submodules load,
+        # so reuse it and execute __init__.py into it rather than replacing it.
+        module = sys.modules.get(full) or importlib.util.module_from_spec(spec)
+        sys.modules[full] = module
+        spec.loader.exec_module(module)
+        _loaded.add(full)
+        return module
 
 
-class _FakeRuntime:
-    """Stand-in for GoveeLeakRuntime: no cloud, no MQTT, records shutdown."""
+    if _PKG not in sys.modules:
+        _pkg = types.ModuleType(_PKG)
+        _pkg.__path__ = [str(_DIR)]
+        sys.modules[_PKG] = _pkg
 
-    instances: list = []
-    sensors_to_load: list = []
-    gateways_to_load: list = []
-    setup_error: Exception | None = None
-    shutdown_gate: asyncio.Event | None = None
-    shutdown_started: asyncio.Event | None = None
-    shutdown_completed: bool = False
-
-    def __init__(self, hass, entry, email, password) -> None:
-        self.hass = hass
-        self.entry = entry
-        self.states: dict = {}
-        self.gateways: list = []
-        self.gateway_device_ids: dict = {}
-        self.shutdown_calls = 0
-        _FakeRuntime.instances.append(self)
-
-    @property
-    def sensors(self):
-        return [state.sensor for state in self.states.values()]
-
-    async def async_setup(self) -> None:
-        self.gateways = list(_FakeRuntime.gateways_to_load)
-        for sensor in _FakeRuntime.sensors_to_load:
-            self.states[sensor.device] = _SensorState(sensor=sensor)
-        if _FakeRuntime.setup_error is not None:
-            raise _FakeRuntime.setup_error
-
-    async def async_shutdown(self) -> None:
-        self.shutdown_calls += 1
-        if _FakeRuntime.shutdown_started is not None:
-            _FakeRuntime.shutdown_started.set()
-        if _FakeRuntime.shutdown_gate is not None:
-            await _FakeRuntime.shutdown_gate.wait()
-        _FakeRuntime.shutdown_completed = True
+    const = _load("const")
+    protocol = _load("protocol")
 
 
-class _GoveeAuthError(Exception):
-    pass
+    @dataclass
+    class _SensorState:
+        sensor: object
+        leak: bool | None = None
+        battery: int | None = None
+        available: bool = False
 
 
-class _NeedsVerificationCode(Exception):
-    pass
+    class _FakeRuntime:
+        """Stand-in for GoveeLeakRuntime: no cloud, no MQTT, records shutdown."""
+
+        instances: list = []
+        sensors_to_load: list = []
+        gateways_to_load: list = []
+        setup_error: Exception | None = None
+        shutdown_gate: asyncio.Event | None = None
+        shutdown_started: asyncio.Event | None = None
+        shutdown_completed: bool = False
+
+        def __init__(self, hass, entry, email, password) -> None:
+            self.hass = hass
+            self.entry = entry
+            self.states: dict = {}
+            self.gateways: list = []
+            self.gateway_device_ids: dict = {}
+            self.platforms_initialized: set = set()
+            self.shutdown_calls = 0
+            _FakeRuntime.instances.append(self)
+
+        @property
+        def sensors(self):
+            return [state.sensor for state in self.states.values()]
+
+        async def async_setup(self) -> None:
+            self.gateways = list(_FakeRuntime.gateways_to_load)
+            for sensor in _FakeRuntime.sensors_to_load:
+                self.states[sensor.device] = _SensorState(sensor=sensor)
+            if _FakeRuntime.setup_error is not None:
+                raise _FakeRuntime.setup_error
+
+        async def async_shutdown(self) -> None:
+            self.shutdown_calls += 1
+            if _FakeRuntime.shutdown_started is not None:
+                _FakeRuntime.shutdown_started.set()
+            if _FakeRuntime.shutdown_gate is not None:
+                await _FakeRuntime.shutdown_gate.wait()
+            _FakeRuntime.shutdown_completed = True
 
 
-_stub(f"{_PKG}.api", GoveeAuthError=_GoveeAuthError, NeedsVerificationCode=_NeedsVerificationCode)
-_stub(
-    f"{_PKG}.runtime",
-    GoveeLeakRuntime=_FakeRuntime,
-    SensorState=_SensorState,
-)
+    class _GoveeAuthError(Exception):
+        pass
 
-entity = _load("entity")
-integration = _load("")
 
-for _name, _original in _saved_modules.items():
-    if _original is None:
-        sys.modules.pop(_name, None)
-    else:
-        sys.modules[_name] = _original
+    class _NeedsVerificationCode(Exception):
+        pass
+
+
+    _stub(f"{_PKG}.api", GoveeAuthError=_GoveeAuthError, NeedsVerificationCode=_NeedsVerificationCode)
+    _stub(
+        f"{_PKG}.runtime",
+        GoveeLeakRuntime=_FakeRuntime,
+        SensorState=_SensorState,
+    )
+
+    entity = _load("entity")
+    integration = _load("")
+finally:
+    for _name, _original in _saved_modules.items():
+        if _original is None:
+            sys.modules.pop(_name, None)
+        else:
+            sys.modules[_name] = _original
+
 
 
 def _sensor(device: str, gateway: str = "GW1", sno: int = 0):
@@ -272,7 +275,12 @@ class _Hass:
         self.loaded_platforms: set = set()
         self.forward_partial: list | None = None
         self.forward_error: BaseException | None = None
+        # Platforms HA silently fails to start: forwarding returns
+        # normally but they never initialize.
+        self.forward_missing: set = set()
         self.unload_error: Exception | None = None
+        self.unload_gate: asyncio.Event | None = None
+        self.unload_started: asyncio.Event | None = None
         self.unload_result: bool = True
         self.create_entities: bool = False
 
@@ -282,10 +290,19 @@ class _Hass:
                     f"duplicate setup: {self.loaded_platforms} still loaded"
                 )
             self.forwarded.append((entry.entry_id, list(platforms)))
+            runtime = self.data[const.DOMAIN][entry.entry_id]
             if self.forward_partial is not None:
                 self.loaded_platforms.update(self.forward_partial)
+                runtime.platforms_initialized.update(
+                    platform.value for platform in self.forward_partial
+                )
                 raise self.forward_error or RuntimeError("platform setup failed")
             self.loaded_platforms.update(platforms)
+            runtime.platforms_initialized.update(
+                platform.value
+                for platform in platforms
+                if platform not in self.forward_missing
+            )
             if self.create_entities:
                 # Mirror the entity platforms: each sensor entity's
                 # device info is applied to the persistent registry.
@@ -296,6 +313,10 @@ class _Hass:
 
         async def _unload(entry, platforms):
             self.unload_calls.append((entry.entry_id, list(platforms)))
+            if self.unload_started is not None:
+                self.unload_started.set()
+            if self.unload_gate is not None:
+                await self.unload_gate.wait()
             if self.unload_error is not None:
                 raise self.unload_error
             self.loaded_platforms.difference_update(platforms)
@@ -454,6 +475,8 @@ def test_cancelled_platform_setup_shuts_down_runtime():
         async def _hang(entry, platforms):
             # One platform loaded before the cancellation lands.
             hass.loaded_platforms.add(_Platform.SENSOR)
+            runtime = hass.data[const.DOMAIN][entry.entry_id]
+            runtime.platforms_initialized.add(_Platform.SENSOR.value)
             forwarding.set()
             await asyncio.Event().wait()
 
@@ -628,3 +651,73 @@ def test_reload_unlink_and_repair_against_persistent_registry():
         assert hass.registry.devices["S2"].via_device_id == "ha-GW1"
 
     asyncio.run(_run())
+
+
+def test_silent_platform_failure_rolls_back_and_retry_succeeds():
+    """HA can return normally when a platform fails to start.
+
+    Setup must verify the leak-sensor platform actually initialized
+    instead of reporting success, roll back what loaded, and let the
+    same entry retry cleanly.
+    """
+    _reset_fake_runtime([_sensor("S1")])
+    hass = _Hass(_Registry())
+    hass.forward_missing = {_Platform.BINARY_SENSOR}
+    entry = _entry()
+
+    try:
+        asyncio.run(integration.async_setup_entry(hass, entry))
+    except _ConfigEntryNotReady as err:
+        assert "binary_sensor" in str(err)
+    else:  # pragma: no cover
+        raise AssertionError("setup should not report success")
+
+    first_runtime = _FakeRuntime.instances[-1]
+    assert first_runtime.shutdown_calls == 1
+    assert hass.loaded_platforms == set()
+    assert len(hass.unload_calls) == 1
+    assert "entry-1" not in hass.data.get(const.DOMAIN, {})
+
+    hass.forward_missing = set()
+    assert asyncio.run(integration.async_setup_entry(hass, entry)) is True
+    assert hass.loaded_platforms == set(integration.PLATFORMS)
+
+
+def test_cancellation_during_cleanup_after_setup_error_not_swallowed():
+    """Cancel arriving during rollback cleanup must surface as cancelled,
+    not be swallowed by the cleanup result / original setup error."""
+    _reset_fake_runtime([_sensor("S1")])
+    hass = _Hass(_Registry())
+    hass.forward_partial = [_Platform.SENSOR]
+    hass.forward_error = RuntimeError("platform setup failed")
+
+    async def _run():
+        hass.unload_gate = asyncio.Event()
+        hass.unload_started = asyncio.Event()
+        task = asyncio.ensure_future(
+            integration.async_setup_entry(hass, _entry())
+        )
+        try:
+            await asyncio.wait_for(hass.unload_started.wait(), 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            hass.unload_gate.set()
+            try:
+                await asyncio.wait_for(task, 5)
+            except asyncio.CancelledError:
+                pass
+            else:  # pragma: no cover
+                raise AssertionError("cancellation was swallowed")
+        finally:
+            hass.unload_gate.set()
+            if not task.done():
+                task.cancel()
+                try:
+                    await asyncio.wait_for(task, 5)
+                except (asyncio.CancelledError, TimeoutError):
+                    pass
+
+    asyncio.run(_run())
+    runtime = _FakeRuntime.instances[-1]
+    assert runtime.shutdown_calls == 1
+    assert hass.loaded_platforms == set()

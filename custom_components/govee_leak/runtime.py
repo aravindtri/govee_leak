@@ -90,8 +90,15 @@ class GoveeLeakRuntime:
         # async_setup_entry (gateway devices are registered before the
         # platforms load) so entities can link with via_device_id.
         self.gateway_device_ids: dict[str, str] = {}
-        # (gateway_device, sno) -> device id
+        # (gateway_device, sno) -> device id, for unambiguous routes only
         self._route: dict[tuple[str, int], str] = {}
+        # Routes claimed by more than one sensor: readings on them cannot
+        # be attributed, so neither sensor is available through them.
+        self._ambiguous_routes: set[tuple[str, int]] = set()
+        # Platform domains whose async_setup_entry ran to completion.
+        # HA can return normally from forwarding even when a platform
+        # failed to start, so setup verifies these before succeeding.
+        self.platforms_initialized: set[str] = set()
 
     @property
     def sensors(self) -> list[LeakSensor]:
@@ -115,8 +122,22 @@ class GoveeLeakRuntime:
             self.states[sensor.device] = SensorState(
                 sensor=sensor, battery=sensor.battery
             )
-            if sensor.gateway_device:
-                self._route[(sensor.gateway_device, sensor.sno)] = sensor.device
+            route = (sensor.gateway_device, sensor.sno)
+            if not sensor.gateway_device or not 0 <= sensor.sno <= 255:
+                continue
+            if route in self._route or route in self._ambiguous_routes:
+                # Duplicate gateway/index pair: neither sensor has a
+                # unique route, and readings must not be attributed to
+                # whichever happened to be parsed last.
+                self._route.pop(route, None)
+                self._ambiguous_routes.add(route)
+                _LOGGER.warning(
+                    "Duplicate Govee sensor route gateway=%s sno=%s; "
+                    "both sensors will be unavailable",
+                    *route,
+                )
+            else:
+                self._route[route] = sensor.device
 
         _LOGGER.info(
             "Discovered %d Govee leak sensors on %d gateways",
@@ -269,12 +290,19 @@ class GoveeLeakRuntime:
     def _apply_connection(self, connected: bool) -> None:
         for device, state in self.states.items():
             # Broker connectivity alone does not make a sensor available:
-            # an unpaired sensor has no gateway route for leak readings.
+            # it needs a valid, unique route (gateway + sensor index)
+            # that incoming frames can actually match. An unpaired
+            # sensor, a missing index (-1), or a duplicate
+            # gateway/index pair has no usable route.
+            sensor = state.sensor
             state.available = bool(
                 connected
                 and not self._closed
-                and state.sensor.gateway_device
-                and state.sensor.gateway_topic
+                and sensor.gateway_device
+                and sensor.gateway_topic
+                and 0 <= sensor.sno <= 255
+                and self._route.get((sensor.gateway_device, sensor.sno))
+                == device
             )
             async_dispatcher_send(self.hass, f"{SIGNAL_AVAILABILITY}_{device}")
 
@@ -282,12 +310,16 @@ class GoveeLeakRuntime:
         """Flag every sensor unavailable (called from the HA loop)."""
         self._handle_connection_threadsafe(False)
 
-    async def _async_wait_shielded(self, task: asyncio.Task) -> bool:
-        """Wait for a task to finish; return True if we were cancelled.
+    async def _async_wait_shielded(
+        self, task: asyncio.Task
+    ) -> tuple[bool, BaseException | None]:
+        """Wait for a task; return (waiter_cancelled, worker_error).
 
         Cancellation of the waiter does not stop the underlying executor
         worker, so keep waiting (shielded) and let the caller re-raise
-        the cancellation after cleanup has actually finished.
+        the cancellation after cleanup has actually finished. The
+        worker's own error is returned, not discarded, so callers can
+        surface it instead of reporting a clean shutdown.
         """
         cancelled = False
         while not task.done():
@@ -297,11 +329,10 @@ class GoveeLeakRuntime:
                 cancelled = True
             except Exception:  # noqa: BLE001
                 break
+        error = None
         if task.done() and not task.cancelled():
-            # Retrieve any exception so it is not reported as unhandled;
-            # the original waiter (if any) already saw it via its shield.
-            task.exception()
-        return cancelled
+            error = task.exception()
+        return cancelled, error
 
     async def async_shutdown(self) -> None:
         # First, so in-flight setup/restart work cannot start a new
@@ -319,13 +350,27 @@ class GoveeLeakRuntime:
             # Startup may still be running in the executor even though
             # its waiter was cancelled. Wait for it before stop(), or
             # start() can finish afterwards and leave a live client.
-            cancelled = await self._async_wait_shielded(start_task) or cancelled
+            start_cancelled, start_error = await self._async_wait_shielded(
+                start_task
+            )
+            cancelled = start_cancelled or cancelled
+            if start_error is not None:
+                _LOGGER.warning(
+                    "Govee IoT startup failed during shutdown: %s", start_error
+                )
         iot = self._iot
         self._iot = None
+        stop_error = None
         if iot is not None:
             stop_task = asyncio.ensure_future(
                 self.hass.async_add_executor_job(iot.stop)
             )
-            cancelled = await self._async_wait_shielded(stop_task) or cancelled
+            stop_cancelled, stop_error = await self._async_wait_shielded(
+                stop_task
+            )
+            cancelled = stop_cancelled or cancelled
         if cancelled:
-            raise asyncio.CancelledError
+            raise asyncio.CancelledError from stop_error
+        if stop_error is not None:
+            # A failed stop is not a clean unload: surface it.
+            raise stop_error

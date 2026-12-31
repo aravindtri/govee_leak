@@ -48,103 +48,108 @@ def _stub(name: str, **attrs) -> types.ModuleType:
     return module
 
 
-_helpers = _stub("homeassistant.helpers")
-_stub("homeassistant")
-_stub("homeassistant.config_entries", ConfigEntry=object)
-_stub("homeassistant.core", HomeAssistant=object, callback=lambda func: func)
-_stub(
-    "homeassistant.helpers.dispatcher",
-    async_dispatcher_send=lambda *args: None,
-)
-_stub(
-    "homeassistant.helpers.event",
-    async_track_time_interval=lambda *args: (lambda: None),
-)
-sys.modules["homeassistant"].helpers = _helpers
+try:
+    _helpers = _stub("homeassistant.helpers")
+    _stub("homeassistant")
+    _stub("homeassistant.config_entries", ConfigEntry=object)
+    _stub("homeassistant.core", HomeAssistant=object, callback=lambda func: func)
+    _stub(
+        "homeassistant.helpers.dispatcher",
+        async_dispatcher_send=lambda *args: None,
+    )
+    _stub(
+        "homeassistant.helpers.event",
+        async_track_time_interval=lambda *args: (lambda: None),
+    )
+    sys.modules["homeassistant"].helpers = _helpers
 
 
-class _FakeCreds:
-    token = "token"
+    class _FakeCreds:
+        token = "token"
 
 
-class _FakeCloud:
-    """Blocking cloud fake; authenticate can be gated on an event."""
+    class _FakeCloud:
+        """Blocking cloud fake; authenticate can be gated on an event."""
 
-    device_list_payload: dict = {"devices": []}
-    auth_gate: threading.Event | None = None
-    auth_started: threading.Event | None = None
+        device_list_payload: dict = {"devices": []}
+        auth_gate: threading.Event | None = None
+        auth_started: threading.Event | None = None
 
-    def __init__(self, email, password) -> None:
-        pass
+        def __init__(self, email, password) -> None:
+            pass
 
-    def authenticate(self, code=None):
-        if _FakeCloud.auth_started is not None:
-            _FakeCloud.auth_started.set()
-        if _FakeCloud.auth_gate is not None:
-            _FakeCloud.auth_gate.wait(timeout=10)
-        return _FakeCreds()
+        def authenticate(self, code=None):
+            if _FakeCloud.auth_started is not None:
+                _FakeCloud.auth_started.set()
+            if _FakeCloud.auth_gate is not None:
+                _FakeCloud.auth_gate.wait(timeout=10)
+            return _FakeCreds()
 
-    def device_list(self, token):
-        return _FakeCloud.device_list_payload
-
-
-class _FakeIotClient:
-    """MQTT fake whose start() can block in the executor thread."""
-
-    instances: list = []
-    start_gate: threading.Event | None = None
-    start_started: threading.Event | None = None
-
-    def __init__(self, creds, on_readings, on_connection=None, poll_topics=None):
-        self.on_connection = on_connection
-        self.start_completed = False
-        self.stop_calls = 0
-        self.stopped_after_start = False
-        _FakeIotClient.instances.append(self)
-
-    def start(self) -> None:
-        if _FakeIotClient.start_started is not None:
-            _FakeIotClient.start_started.set()
-        if _FakeIotClient.start_gate is not None:
-            _FakeIotClient.start_gate.wait(timeout=10)
-        self.start_completed = True
-
-    def stop(self) -> None:
-        self.stop_calls += 1
-        self.stopped_after_start = self.start_completed
-
-    def poll_now(self) -> bool:
-        return True
-
-    def last_activity_age(self) -> float:
-        return 0.0
+        def device_list(self, token):
+            return _FakeCloud.device_list_payload
 
 
-_pkg = types.ModuleType(_PKG)
-_pkg.__path__ = [str(_DIR)]
-sys.modules[_PKG] = _pkg
-_stub(f"{_PKG}.api", GoveeCloud=_FakeCloud, GoveeCreds=_FakeCreds)
-_stub(f"{_PKG}.iot", GoveeIotClient=_FakeIotClient)
+    class _FakeIotClient:
+        """MQTT fake whose start() can block in the executor thread."""
+
+        instances: list = []
+        start_gate: threading.Event | None = None
+        stop_error: Exception | None = None
+        start_started: threading.Event | None = None
+
+        def __init__(self, creds, on_readings, on_connection=None, poll_topics=None):
+            self.on_connection = on_connection
+            self.start_completed = False
+            self.stop_calls = 0
+            self.stopped_after_start = False
+            _FakeIotClient.instances.append(self)
+
+        def start(self) -> None:
+            if _FakeIotClient.start_started is not None:
+                _FakeIotClient.start_started.set()
+            if _FakeIotClient.start_gate is not None:
+                _FakeIotClient.start_gate.wait(timeout=10)
+            self.start_completed = True
+
+        def stop(self) -> None:
+            self.stop_calls += 1
+            self.stopped_after_start = self.start_completed
+            if _FakeIotClient.stop_error is not None:
+                raise _FakeIotClient.stop_error
+
+        def poll_now(self) -> bool:
+            return True
+
+        def last_activity_age(self) -> float:
+            return 0.0
 
 
-def _load(name: str):
-    full = f"{_PKG}.{name}"
-    spec = importlib.util.spec_from_file_location(full, _DIR / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[full] = module
-    spec.loader.exec_module(module)
-    return module
+    _pkg = types.ModuleType(_PKG)
+    _pkg.__path__ = [str(_DIR)]
+    sys.modules[_PKG] = _pkg
+    _stub(f"{_PKG}.api", GoveeCloud=_FakeCloud, GoveeCreds=_FakeCreds)
+    _stub(f"{_PKG}.iot", GoveeIotClient=_FakeIotClient)
 
 
-const = _load("const")
-protocol = _load("protocol")
-runtime_module = _load("runtime")
+    def _load(name: str):
+        full = f"{_PKG}.{name}"
+        spec = importlib.util.spec_from_file_location(full, _DIR / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[full] = module
+        spec.loader.exec_module(module)
+        return module
 
-for _name, _original in _saved_modules.items():
-    if _original is None:
-        sys.modules.pop(_name, None)
-    else:
-        sys.modules[_name] = _original
+
+    const = _load("const")
+    protocol = _load("protocol")
+    runtime_module = _load("runtime")
+finally:
+    for _name, _original in _saved_modules.items():
+        if _original is None:
+            sys.modules.pop(_name, None)
+        else:
+            sys.modules[_name] = _original
+
 
 
 class _Hass:
@@ -183,6 +188,7 @@ def _reset_fakes(payload) -> None:
     _FakeCloud.auth_started = None
     _FakeIotClient.instances = []
     _FakeIotClient.start_gate = None
+    _FakeIotClient.stop_error = None
     _FakeIotClient.start_started = None
 
 
@@ -332,5 +338,57 @@ def test_unpaired_sensor_not_available_on_broker_connect():
         await runtime.async_shutdown()
         runtime._apply_connection(True)
         assert runtime.states["S1"].available is False
+
+    asyncio.run(_run())
+
+
+def test_duplicate_route_and_missing_index_stay_unavailable():
+    _reset_fakes(
+        {
+            "devices": [
+                _gateway_entry(),
+                _sensor_entry("S1", sno=0),
+                _sensor_entry("S2", sno=0),  # duplicate gateway/index pair
+                _sensor_entry("S3", sno=1),
+            ]
+        }
+    )
+    # S3 loses its sensor index in discovery.
+    del _FakeCloud.device_list_payload["devices"][3]["deviceExt"][
+        "deviceSettings"
+    ]["sno"]
+
+    async def _run():
+        runtime = _make_runtime(asyncio.get_running_loop())
+        await runtime.async_setup()
+        runtime._apply_connection(True)
+        # Neither duplicate has a unique route; S3 has no usable index.
+        assert runtime.states["S1"].available is False
+        assert runtime.states["S2"].available is False
+        assert runtime.states["S3"].available is False
+        # Readings on the ambiguous route are not attributed to either.
+        runtime._apply_readings(
+            "GW", [protocol.SensorReading(sno=0, battery=50, leak=True)]
+        )
+        assert runtime.states["S1"].leak is None
+        assert runtime.states["S2"].leak is None
+        await runtime.async_shutdown()
+
+    asyncio.run(_run())
+
+
+def test_failed_stop_surfaces_instead_of_clean_unload():
+    _reset_fakes({"devices": [_gateway_entry(), _sensor_entry()]})
+
+    async def _run():
+        runtime = _make_runtime(asyncio.get_running_loop())
+        await runtime.async_setup()
+        _FakeIotClient.stop_error = RuntimeError("stop exploded")
+        try:
+            await runtime.async_shutdown()
+        except RuntimeError as err:
+            assert str(err) == "stop exploded"
+        else:  # pragma: no cover
+            raise AssertionError("shutdown should surface the stop failure")
 
     asyncio.run(_run())

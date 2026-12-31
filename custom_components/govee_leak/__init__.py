@@ -62,6 +62,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        # HA can return normally even when a platform failed to start
+        # (the failure is logged, not propagated), which would report
+        # success with no leak sensors. Each platform records itself
+        # on the runtime when its setup completes; verify all of them
+        # actually initialized, and roll back + retry if not.
+        missing = {platform.value for platform in PLATFORMS} - (
+            runtime.platforms_initialized
+        )
+        if missing:
+            raise ConfigEntryNotReady(
+                f"Govee leak platforms failed to initialize: {sorted(missing)}"
+            )
     except BaseException:
         # The MQTT client and timers are already running, and HA does not
         # call async_unload_entry after a failed setup, so without this a
@@ -95,17 +107,21 @@ async def _async_cleanup_quietly(coro, description: str):
     """
     task = asyncio.ensure_future(coro)
     cancelled = False
+    result = None
     while not task.done():
         try:
-            return await asyncio.shield(task)
+            result = await asyncio.shield(task)
         except asyncio.CancelledError:
             cancelled = True
         except Exception:  # noqa: BLE001
             _LOGGER.exception("Failed to %s after setup error", description)
             break
     if cancelled:
+        # Cancellation that arrived during cleanup (e.g. after an
+        # ordinary setup error) must not be swallowed by returning
+        # the cleanup result.
         raise asyncio.CancelledError
-    return None
+    return result
 
 
 async def _async_shutdown_quietly(runtime: GoveeLeakRuntime) -> None:
@@ -147,7 +163,7 @@ def _register_gateway_devices(
             "config_entry_id": entry.entry_id,
             "identifiers": {(DOMAIN, gateway.device)},
             "manufacturer": "Govee",
-            "name": gateway.name,
+            "name": gateway.name or f"Govee Gateway {gateway.device[-5:]}",
         }
         if gateway.sku:
             device_info["model"] = gateway.sku
