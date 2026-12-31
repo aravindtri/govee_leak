@@ -12,12 +12,14 @@ real‑time stream, decodes the device frames, and exposes each sensor in Home A
 ## Features
 
 - Appears in **Settings → Devices & Services** (`cloud_push`)
-- One HA device per leak sensor, with:
+- One HA device per leak sensor, linked to its gateway device, with:
   - **Leak** binary sensor (`moisture`)
   - **Low battery** binary sensor (`battery`, diagnostic)
   - **Battery %** sensor (diagnostic)
 - Real‑time push (no polling) via the account's AWS IoT MQTT topic
 - Automatic credential refresh
+
+Requires Home Assistant **2026.8.0** or newer.
 
 ## Installation (HACS)
 
